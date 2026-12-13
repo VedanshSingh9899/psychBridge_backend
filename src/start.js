@@ -7,7 +7,7 @@
 //   - "api"             : Runs only the Express HTTP API server (`src/index.js`).
 //   - "worker"          : Runs only the Central Worker Manager (`src/worker/worker.js`).
 
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import env from './config/env.js';
@@ -15,6 +15,75 @@ import { runDbInit } from './scripts/initDb.js';
 import logger from './utils/logger.js';
 
 const ROOT_DIR = path.resolve(import.meta.dirname, '..');
+let embeddedRedisChild = null;
+let embeddedPgStarted = false;
+
+function shouldStartEmbeddedServices() {
+  const mode = (process.env.EMBEDDED_SERVICES || 'false').trim().toLowerCase();
+  if (mode === 'true') return true;
+  if (mode === 'false') return false;
+  // "auto": start embedded Postgres & Redis if external URLs are not configured
+  const hasExternalDb = Boolean((process.env.DATABASE_URL || '').trim()) || (process.env.PG_HOST && process.env.PG_HOST !== 'localhost' && process.env.PG_HOST !== '127.0.0.1');
+  const hasExternalRedis = Boolean((process.env.REDIS_URL || '').trim()) && !/^redis:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(process.env.REDIS_URL.trim());
+  return !hasExternalDb && !hasExternalRedis;
+}
+
+function startEmbeddedServicesIfNeeded() {
+  if (!shouldStartEmbeddedServices()) return;
+
+  logger.info('[launcher] starting embedded Redis & PostgreSQL inside container');
+
+  // 1. Start Redis
+  embeddedRedisChild = spawn('su-exec', ['redis', 'redis-server', '--dir', '/var/lib/redis', '--maxmemory-policy', 'noeviction'], {
+    stdio: 'ignore',
+  });
+  process.env.REDIS_URL = process.env.REDIS_URL || 'redis://127.0.0.1:6379';
+
+  // 2. Initialize & start PostgreSQL
+  const pgData = '/var/lib/postgresql/data';
+  if (!fs.existsSync(path.join(pgData, 'PG_VERSION'))) {
+    logger.info('[launcher] initializing embedded PostgreSQL data directory');
+    execFileSync('su-exec', ['postgres', 'initdb', '-D', pgData, '--auth=trust'], { stdio: 'inherit' });
+  }
+  execFileSync('su-exec', ['postgres', 'pg_ctl', '-D', pgData, '-l', '/tmp/postgres.log', '-o', '-k /run/postgresql', 'start'], {
+    stdio: 'inherit',
+  });
+  embeddedPgStarted = true;
+
+  // Ensure database exists
+  try {
+    execFileSync('su-exec', ['postgres', 'psql', '-h', '/run/postgresql', '-tc', "SELECT 1 FROM pg_database WHERE datname='psycbridge'"], {
+      stdio: 'pipe',
+    });
+    const out = execFileSync('su-exec', ['postgres', 'psql', '-h', '/run/postgresql', '-tAc', "SELECT 1 FROM pg_database WHERE datname='psycbridge'"], {
+      encoding: 'utf8',
+    }).trim();
+    if (out !== '1') {
+      execFileSync('su-exec', ['postgres', 'createdb', '-h', '/run/postgresql', 'psycbridge'], { stdio: 'inherit' });
+    }
+  } catch (err) {
+    logger.warn(`[launcher] embedded createdb check: ${err.message}`);
+  }
+
+  process.env.PG_HOST = '127.0.0.1';
+  process.env.PG_PORT = '5432';
+  process.env.PG_USER = 'postgres';
+  process.env.PG_DATABASE = 'psycbridge';
+  process.env.PG_SSL = 'false';
+  process.env.DATABASE_URL = 'postgresql://postgres@127.0.0.1:5432/psycbridge';
+  logger.info('[launcher] embedded Redis (127.0.0.1:6379) & PostgreSQL (127.0.0.1:5432/psycbridge) ready');
+}
+
+function stopEmbeddedServices() {
+  if (embeddedRedisChild && !embeddedRedisChild.killed) {
+    try { embeddedRedisChild.kill('SIGTERM'); } catch {}
+  }
+  if (embeddedPgStarted) {
+    try {
+      execFileSync('su-exec', ['postgres', 'pg_ctl', '-D', '/var/lib/postgresql/data', 'stop', '-m', 'fast'], { stdio: 'ignore' });
+    } catch {}
+  }
+}
 
 function ensureStorageDirectories() {
   const dirs = [
@@ -122,6 +191,7 @@ function startSupervisorAll() {
 
     Promise.allSettled(waitPromises).then(() => {
       clearTimeout(forceTimer);
+      stopEmbeddedServices();
       process.exit(exitCode);
     });
   }
@@ -136,6 +206,7 @@ function startSupervisorAll() {
 
 async function boot() {
   ensureStorageDirectories();
+  startEmbeddedServicesIfNeeded();
   const mode = (env.START_MODE || 'all').toLowerCase();
 
   if (mode === 'worker') {

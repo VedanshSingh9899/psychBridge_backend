@@ -1,8 +1,8 @@
 FROM node:20-alpine
 
-# tini ensures clean PID 1 signal forwarding (SIGTERM) and zombie reaping
-# when START_MODE=all supervises both API and Worker processes
-RUN apk add --no-cache tini
+# tini: clean PID 1 signal forwarding (SIGTERM) & zombie reaping
+# postgresql + redis + su-exec: optional all-in-one embedded DB/Redis mode when external URLs aren't set
+RUN apk add --no-cache tini postgresql postgresql-contrib redis su-exec
 
 WORKDIR /app
 
@@ -14,25 +14,34 @@ RUN npm ci --omit=dev && npm cache clean --force
 COPY src ./src
 COPY psycbridge-schema.sql ./psycbridge-schema.sql
 
-# Pre-create writable storage directories for non-root container execution
+# Pre-create writable storage & embedded DB/Redis directories
 RUN mkdir -p /app/storage/kyc/incoming \
              /app/storage/kyc/vault \
              /app/src/storage/raw \
              /app/src/storage/processed \
+             /var/lib/postgresql/data \
+             /run/postgresql \
+             /var/lib/redis \
+    && chown -R postgres:postgres /var/lib/postgresql /run/postgresql \
+    && chown -R redis:redis /var/lib/redis \
     && chown -R node:node /app
-
-USER node
 
 # Production defaults (Render automatically overrides PORT at runtime)
 # START_MODE:
 #   - "all"    : Runs Express API + Central Worker Manager (avatar, pdf, kyc-document-worker) together
 #   - "api"    : Runs Express API only
 #   - "worker" : Runs Central Worker Manager only
+# EMBEDDED_SERVICES:
+#   - "auto"   : Starts embedded Postgres & Redis inside container if DATABASE_URL/REDIS_URL are not set
+#   - "true"   : Always starts embedded Postgres & Redis
+#   - "false"  : Never starts embedded services
 ENV NODE_ENV=production \
     DOCKER=true \
     HOST=0.0.0.0 \
     PORT=3000 \
     START_MODE=all \
+    AUTO_INIT_DB=true \
+    EMBEDDED_SERVICES=auto \
     KYC_WORKER_MODE=queue \
     WORKER_SOCKET_HOST=127.0.0.1 \
     WORKER_SOCKET_PORT=4500
