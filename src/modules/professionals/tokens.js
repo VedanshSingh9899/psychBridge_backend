@@ -1,0 +1,152 @@
+// backend/src/modules/professionals/tokens.js
+// VibeSec-compliant JWT + HttpOnly cookie + CSRF helpers:
+// - Explicit HS256 algorithm on both sign and verify (blocks alg:none & confusion)
+// - Unique UUIDv4 `jti` on every access/onboarding token for immediate revocation
+// - Refresh tokens are opaque CSPRNG strings stored as SHA-256 hashes in PostgreSQL
+// - Fail-closed revocation lookup when checking Redis deny-list
+
+import crypto from 'node:crypto';
+import jwt from 'jsonwebtoken';
+import env from '../../config/env.js';
+import { generateOpaqueToken, resolveJwtSecret, sha256Hex } from '../../utils/crypto.js';
+import { httpError } from './validators.js';
+
+export const COOKIES = Object.freeze({
+  ACCESS: 'pb_pro_access',
+  REFRESH: 'pb_pro_refresh',
+  ONBOARDING: 'pb_pro_onboarding',
+  CSRF: 'pb_csrf',
+});
+
+export function parseCookies(cookieHeader) {
+  const out = {};
+  if (!cookieHeader || typeof cookieHeader !== 'string') return out;
+  for (const part of cookieHeader.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    if (!key) continue;
+    try {
+      out[key] = decodeURIComponent(val);
+    } catch {
+      out[key] = val;
+    }
+  }
+  return out;
+}
+
+export function signOnboardingToken({ accountId }, config = env) {
+  const jti = crypto.randomUUID();
+  const token = jwt.sign(
+    { sub: accountId, role: 'practitioner', scope: 'onboarding', jti },
+    resolveJwtSecret(config),
+    { algorithm: 'HS256', expiresIn: config.ONBOARDING_TOKEN_EXPIRES_IN || '2h' },
+  );
+  return { token, jti };
+}
+
+export function signPractitionerAccessToken({ accountId, role, status, provisionalCode }, config = env) {
+  const jti = crypto.randomUUID();
+  const token = jwt.sign(
+    {
+      sub: accountId,
+      role: role || 'practitioner',
+      status: status || 'provisional',
+      provisional_code: provisionalCode || null,
+      scope: 'session',
+      jti,
+    },
+    resolveJwtSecret(config),
+    { algorithm: 'HS256', expiresIn: config.JWT_EXPIRES_IN || '15m' },
+  );
+  return { token, jti };
+}
+
+export function verifyScopedJwt(token, allowedScopes, config = env) {
+  let decoded;
+  try {
+    decoded = jwt.verify(token, resolveJwtSecret(config), { algorithms: ['HS256'] });
+  } catch {
+    throw httpError(401, 'INVALID_TOKEN', 'Session token is invalid or expired.');
+  }
+  if (!decoded || typeof decoded !== 'object' || !decoded.sub || !decoded.jti) {
+    throw httpError(401, 'INVALID_TOKEN', 'Malformed session token.');
+  }
+  if (Array.isArray(allowedScopes) && !allowedScopes.includes(decoded.scope)) {
+    throw httpError(403, 'INSUFFICIENT_SCOPE', 'Token scope is not permitted for this action.');
+  }
+  return decoded;
+}
+
+export function createRefreshTokenPair(ttlDays = 7) {
+  const raw = generateOpaqueToken(36);
+  const hash = sha256Hex(raw);
+  const expiresAt = new Date(Date.now() + ttlDays * 24 * 60 * 60 * 1000);
+  return { raw, hash, expiresAt };
+}
+
+function cookieBase(config = env) {
+  const isSecure = Boolean(config.COOKIE_SECURE) || config.NODE_ENV === 'production';
+  return {
+    httpOnly: true,
+    secure: isSecure,
+    sameSite: 'strict',
+    path: '/',
+  };
+}
+
+export function setOnboardingCookies(res, onboardingToken, config = env) {
+  const csrf = generateOpaqueToken(24);
+  res.cookie(COOKIES.ONBOARDING, onboardingToken, { ...cookieBase(config), maxAge: 2 * 60 * 60 * 1000 });
+  res.cookie(COOKIES.CSRF, csrf, {
+    httpOnly: false,
+    secure: cookieBase(config).secure,
+    sameSite: 'strict',
+    path: '/',
+    maxAge: 2 * 60 * 60 * 1000,
+  });
+  return csrf;
+}
+
+export function setSessionCookies(res, { accessToken, refreshToken }, config = env) {
+  const csrf = generateOpaqueToken(24);
+  res.clearCookie(COOKIES.ONBOARDING, cookieBase(config));
+  res.cookie(COOKIES.ACCESS, accessToken, { ...cookieBase(config), maxAge: 15 * 60 * 1000 });
+  res.cookie(COOKIES.REFRESH, refreshToken, { ...cookieBase(config), maxAge: 7 * 24 * 60 * 60 * 1000 });
+  res.cookie(COOKIES.CSRF, csrf, {
+    httpOnly: false,
+    secure: cookieBase(config).secure,
+    sameSite: 'strict',
+    path: '/',
+    maxAge: 7 * 24 * 60 * 60 * 1000,
+  });
+  return csrf;
+}
+
+export function clearAuthCookies(res, config = env) {
+  const base = cookieBase(config);
+  res.clearCookie(COOKIES.ONBOARDING, base);
+  res.clearCookie(COOKIES.ACCESS, base);
+  res.clearCookie(COOKIES.REFRESH, base);
+  res.clearCookie(COOKIES.CSRF, { httpOnly: false, secure: base.secure, sameSite: 'strict', path: '/' });
+}
+
+export function denyKey(jti) {
+  return `pb:jwt:deny:${jti}`;
+}
+
+export async function isJtiRevoked(kv, jti) {
+  if (!kv || kv.isOpen === false) {
+    // Fail closed so revoked tokens cannot bypass auth while Redis is unreachable
+    throw httpError(503, 'SERVICE_UNAVAILABLE', 'Session verification store temporarily unavailable.');
+  }
+  const hit = await kv.get(denyKey(jti));
+  return Boolean(hit);
+}
+
+export async function revokeJti(kv, jti, expUnixSec) {
+  if (!jti || !kv || kv.isOpen === false) return;
+  const remaining = expUnixSec ? Math.max(1, Math.ceil(expUnixSec - Date.now() / 1000)) : 900;
+  await kv.set(denyKey(jti), '1', { EX: remaining });
+}

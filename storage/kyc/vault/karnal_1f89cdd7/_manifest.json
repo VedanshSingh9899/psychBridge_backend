@@ -1,0 +1,33 @@
+{
+  "folder": "karnal_1f89cdd7",
+  "updatedAt": "2026-12-12T06:27:22.455Z",
+  "documents": {
+    "govt_id": {
+      "docId": "06a6a8a2-d6e1-4feb-8b25-a56d1bab1e77",
+      "fileName": "karnal_govt-id_2026_bb17dde9.pdf",
+      "objectKey": "vault/karnal_1f89cdd7/karnal_govt-id_2026_bb17dde9.pdf",
+      "mimeType": "application/pdf",
+      "sizeBytes": 2324818,
+      "sha256": "e8c283851a4bf921d34eb1469ab8d4317536443744b42ee12f02f96a1692b6c6",
+      "storedAt": "2026-12-12T06:27:12.262Z"
+    },
+    "degree": {
+      "docId": "4e1132f2-ba1b-4208-bc6a-4316fccca736",
+      "fileName": "karnal_degree_2026_e0fd8080.pdf",
+      "objectKey": "vault/karnal_1f89cdd7/karnal_degree_2026_e0fd8080.pdf",
+      "mimeType": "application/pdf",
+      "sizeBytes": 2224950,
+      "sha256": "f1679dc20b4d84a78099bacd42e1b6a93ea0cbf794bc347bc2f654f6355658c0",
+      "storedAt": "2026-12-12T06:27:16.388Z"
+    },
+    "signature": {
+      "docId": "84815419-083d-4d55-bab6-8cf8640c70e5",
+      "fileName": "karnal_signature_2026_2144100c.png",
+      "objectKey": "vault/karnal_1f89cdd7/karnal_signature_2026_2144100c.png",
+      "mimeType": "image/png",
+      "sizeBytes": 67125,
+      "sha256": "53f5edc84164d0731aeac63e6dde2419ca712d2c6e25cba76ca463ef9d60402d",
+      "storedAt": "2026-12-12T06:27:22.455Z"
+    }
+  }
+}

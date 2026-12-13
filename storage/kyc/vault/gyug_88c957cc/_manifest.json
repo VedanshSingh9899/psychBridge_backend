@@ -1,0 +1,33 @@
+{
+  "folder": "gyug_88c957cc",
+  "updatedAt": "2026-12-12T05:50:25.250Z",
+  "documents": {
+    "govt_id": {
+      "docId": "3c0da2ad-5f69-4fe0-ba3e-ab37beb9fb4e",
+      "fileName": "gyug_govt-id_2026_da433749.pdf",
+      "objectKey": "vault/gyug_88c957cc/gyug_govt-id_2026_da433749.pdf",
+      "mimeType": "application/pdf",
+      "sizeBytes": 41892,
+      "sha256": "3831c3fc875b35c81010b5fa43090edce56e5c748fd512b1a1da4a9a3a4af2b4",
+      "storedAt": "2026-12-12T05:50:06.074Z"
+    },
+    "degree": {
+      "docId": "a9b47f33-e4e7-4f71-95da-d1e527a914f1",
+      "fileName": "gyug_degree_2026_562e5592.pdf",
+      "objectKey": "vault/gyug_88c957cc/gyug_degree_2026_562e5592.pdf",
+      "mimeType": "application/pdf",
+      "sizeBytes": 41892,
+      "sha256": "3831c3fc875b35c81010b5fa43090edce56e5c748fd512b1a1da4a9a3a4af2b4",
+      "storedAt": "2026-12-12T05:50:11.746Z"
+    },
+    "signature": {
+      "docId": "91ceb4d4-036f-459e-80c4-64a4e7dbd287",
+      "fileName": "gyug_signature_2026_8a834ab3.png",
+      "objectKey": "vault/gyug_88c957cc/gyug_signature_2026_8a834ab3.png",
+      "mimeType": "image/png",
+      "sizeBytes": 67125,
+      "sha256": "53f5edc84164d0731aeac63e6dde2419ca712d2c6e25cba76ca463ef9d60402d",
+      "storedAt": "2026-12-12T05:50:25.250Z"
+    }
+  }
+}
