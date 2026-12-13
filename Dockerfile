@@ -3,6 +3,6 @@ WORKDIR /app
 COPY package*.json ./
 RUN npm ci --omit=dev
 COPY src ./src
-COPY schema.sql ./schema.sql
+COPY psycbridge-schema.sql ./psycbridge-schema.sql
 EXPOSE 3000
 CMD ["node", "src/index.js"]
