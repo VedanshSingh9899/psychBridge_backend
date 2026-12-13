@@ -28,11 +28,13 @@ function asyncHandler(fn) {
 }
 
 function cookieBase(config = env) {
-  const isSecure = Boolean(config.COOKIE_SECURE) || config.NODE_ENV === 'production';
+  const rawSameSite = String(config.COOKIE_SAMESITE || 'strict').toLowerCase();
+  const sameSite = ['strict', 'lax', 'none'].includes(rawSameSite) ? rawSameSite : 'strict';
+  const isSecure = sameSite === 'none' || Boolean(config.COOKIE_SECURE) || config.NODE_ENV === 'production';
   return {
     httpOnly: true,
     secure: isSecure,
-    sameSite: 'strict',
+    sameSite,
     path: '/',
   };
 }
@@ -45,7 +47,7 @@ function setAdminCookies(res, { accessToken, refreshToken }, config = env) {
   res.cookie(ADMIN_COOKIES.CSRF, csrf, {
     httpOnly: false,
     secure: base.secure,
-    sameSite: 'strict',
+    sameSite: base.sameSite,
     path: '/',
     maxAge: 7 * 24 * 60 * 60 * 1000,
   });
@@ -56,7 +58,7 @@ function clearAdminCookies(res, config = env) {
   const base = cookieBase(config);
   res.clearCookie(ADMIN_COOKIES.ACCESS, base);
   res.clearCookie(ADMIN_COOKIES.REFRESH, base);
-  res.clearCookie(ADMIN_COOKIES.CSRF, { httpOnly: false, secure: base.secure, sameSite: 'strict', path: '/' });
+  res.clearCookie(ADMIN_COOKIES.CSRF, { httpOnly: false, secure: base.secure, sameSite: base.sameSite, path: '/' });
 }
 
 function createRequireAdmin({ kv, config }) {

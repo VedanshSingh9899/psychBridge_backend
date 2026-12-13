@@ -1,2 +1,27 @@
 node_modules
-npm-debug.log
+dist
+coverage
+.git
+.gitignore
+.github
+
+# Never bake local .env or credential text files into Docker image
+.env
+.env.*
+src/config/.env
+src/config/.env.*
+!src/config/.env.example
+src/config/*.txt
+
+# Runtime local storage, docs, tests, compose/blueprint configs
+storage
+src/storage
+tests
+docs
+README.md
+docker-compose.yml
+render.yaml
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db

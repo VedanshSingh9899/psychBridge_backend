@@ -54,16 +54,30 @@ function scheduleRetry(reason) {
 
 function createPool() {
   if (pool) return pool;
-  pool = new pg.Pool({
-    host: env.PG_HOST || 'localhost',
-    port: Number(env.PG_PORT) || 5432,
-    user: env.PG_USER || 'postgres',
-    password: env.PG_PASSWORD || 'vedansh',
-    database: env.PG_DATABASE || 'sanshrita',
+  const sslConfig = env.PG_SSL
+    ? { rejectUnauthorized: Boolean(env.PG_SSL_REJECT_UNAUTHORIZED) }
+    : false;
+
+  const baseConfig = {
     max: Number(env.PG_POOL_MAX) || 10,
     idleTimeoutMillis: Number(env.PG_IDLE_TIMEOUT_MS) || 30000,
-    connectionTimeoutMillis: Number(env.PG_CONN_TIMEOUT_MS) || 2000,
-  });
+    connectionTimeoutMillis: Number(env.PG_CONN_TIMEOUT_MS) || 10000,
+    ...(sslConfig ? { ssl: sslConfig } : {}),
+  };
+
+  pool = env.DATABASE_URL
+    ? new pg.Pool({
+        connectionString: env.DATABASE_URL,
+        ...baseConfig,
+      })
+    : new pg.Pool({
+        host: env.PG_HOST || 'localhost',
+        port: Number(env.PG_PORT) || 5432,
+        user: env.PG_USER || 'postgres',
+        password: env.PG_PASSWORD || 'postgres',
+        database: env.PG_DATABASE || 'psycbridge',
+        ...baseConfig,
+      });
 
   pool.on('error', (err) => {
     // Background error (idle client)

@@ -1,1 +1,22 @@
 node_modules/
+dist/
+coverage/
+
+# Environment & local secrets (NEVER commit)
+.env
+.env.*
+!.env.example
+src/config/.env
+src/config/.env.*
+!src/config/.env.example
+src/config/*.txt
+
+# Local runtime file uploads & processed outputs
+storage/
+src/storage/
+
+# Logs & OS artifacts
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db

@@ -1,0 +1,135 @@
+# =============================================================================
+# Render Blueprint (Infrastructure as Code) — psycBridge Backend
+# =============================================================================
+# Deploys:
+#   1. psycbridge-backend : Docker Web Service running START_MODE=all
+#                           (Express API + Central Worker Manager: avatar, pdf, kyc-document-worker)
+#   2. psycbridge-redis   : Managed Render Key Value (Redis-compatible, noeviction for BullMQ)
+#   3. psycbridge-db      : Managed Render PostgreSQL 16 (auto-initialized via AUTO_INIT_DB=true)
+# =============================================================================
+
+databases:
+  - name: psycbridge-db
+    databaseName: psycbridge
+    user: psycbridge
+    plan: free
+
+services:
+  - type: keyvalue
+    name: psycbridge-redis
+    plan: free
+    maxmemoryPolicy: noeviction
+    ipAllowList: [] # internal Render private network only
+
+  - type: web
+    name: psycbridge-backend
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    plan: free
+    healthCheckPath: /healthz
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: HOST
+        value: 0.0.0.0
+      # "all" runs both HTTP API and BullMQ workers (avatar, pdf, kyc-document-worker)
+      # inside one container so local storage & TCP health socket work on Free/Single tier.
+      - key: START_MODE
+        value: all
+      # Automatically applies psycbridge-schema.sql & optional admin seed on startup
+      - key: AUTO_INIT_DB
+        value: "true"
+      - key: KYC_WORKER_MODE
+        value: queue
+      - key: STORAGE_PROVIDER
+        value: local
+      - key: KYC_STORAGE_DIR
+        value: ./storage/kyc
+
+      # Managed Database & Redis links
+      - key: DATABASE_URL
+        fromDatabase:
+          name: psycbridge-db
+          property: connectionString
+      - key: PG_SSL
+        value: "false" # Render internal connectionString is on private network; set "true" for external DBs (Neon/Supabase)
+      - key: REDIS_URL
+        fromService:
+          type: keyvalue
+          name: psycbridge-redis
+          property: connectionString
+
+      # Cryptographic secrets (auto-generated securely by Render)
+      - key: JWT_SECRET
+        generateValue: true
+      - key: OTP_HMAC_SECRET
+        generateValue: true
+      - key: PII_ENCRYPTION_KEY
+        generateValue: true
+
+      # Frontend URLs & Cross-Origin Cookie Policy
+      # Set COOKIE_SAMESITE=none if frontend & backend live on different domains (e.g. vercel.app + onrender.com)
+      - key: APP_PUBLIC_URL
+        sync: false
+      - key: CORS_ALLOWED_ORIGINS
+        sync: false
+      - key: COOKIE_SAMESITE
+        value: none
+      - key: COOKIE_SECURE
+        value: "true"
+
+      # SMTP Email OTP Delivery (Required in production for live email OTPs)
+      - key: SMTP_HOST
+        value: smtp.gmail.com
+      - key: SMTP_PORT
+        value: "465"
+      - key: SMTP_AUTH
+        value: "true"
+      - key: SMTP_USER
+        sync: false
+      - key: SMTP_PASS
+        sync: false
+      - key: EMAIL_FROM
+        value: '"psycBridge" <no-reply@psycbridge.in>'
+
+      # SMS OTP Delivery: none | msg91 | twilio
+      - key: SMS_PROVIDER
+        value: none
+
+      # Optional initial Super Admin seed (applied idempotently when AUTO_INIT_DB=true)
+      - key: ADMIN_SEED_EMAIL
+        sync: false
+      - key: ADMIN_SEED_PASSWORD
+        sync: false
+
+  # ---------------------------------------------------------------------------
+  # OPTIONAL: Dedicated Background Worker Service (Paid Render Plan + S3 Storage)
+  # If you upgrade to a paid plan and switch STORAGE_PROVIDER=s3:
+  #   1. Change START_MODE above on psycbridge-backend from "all" to "api"
+  #   2. Uncomment the worker service below
+  # ---------------------------------------------------------------------------
+  # - type: worker
+  #   name: psycbridge-worker
+  #   runtime: docker
+  #   dockerfilePath: ./Dockerfile
+  #   dockerContext: .
+  #   dockerCommand: node src/start.js
+  #   plan: starter
+  #   envVars:
+  #     - key: NODE_ENV
+  #       value: production
+  #     - key: START_MODE
+  #       value: worker
+  #     - key: DATABASE_URL
+  #       fromDatabase:
+  #         name: psycbridge-db
+  #         property: connectionString
+  #     - key: REDIS_URL
+  #       fromService:
+  #         type: keyvalue
+  #         name: psycbridge-redis
+  #         property: connectionString
+  #     - key: STORAGE_PROVIDER
+  #       value: s3

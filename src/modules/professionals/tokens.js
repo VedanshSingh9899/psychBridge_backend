@@ -87,22 +87,25 @@ export function createRefreshTokenPair(ttlDays = 7) {
 }
 
 function cookieBase(config = env) {
-  const isSecure = Boolean(config.COOKIE_SECURE) || config.NODE_ENV === 'production';
+  const rawSameSite = String(config.COOKIE_SAMESITE || 'strict').toLowerCase();
+  const sameSite = ['strict', 'lax', 'none'].includes(rawSameSite) ? rawSameSite : 'strict';
+  const isSecure = sameSite === 'none' || Boolean(config.COOKIE_SECURE) || config.NODE_ENV === 'production';
   return {
     httpOnly: true,
     secure: isSecure,
-    sameSite: 'strict',
+    sameSite,
     path: '/',
   };
 }
 
 export function setOnboardingCookies(res, onboardingToken, config = env) {
   const csrf = generateOpaqueToken(24);
-  res.cookie(COOKIES.ONBOARDING, onboardingToken, { ...cookieBase(config), maxAge: 2 * 60 * 60 * 1000 });
+  const base = cookieBase(config);
+  res.cookie(COOKIES.ONBOARDING, onboardingToken, { ...base, maxAge: 2 * 60 * 60 * 1000 });
   res.cookie(COOKIES.CSRF, csrf, {
     httpOnly: false,
-    secure: cookieBase(config).secure,
-    sameSite: 'strict',
+    secure: base.secure,
+    sameSite: base.sameSite,
     path: '/',
     maxAge: 2 * 60 * 60 * 1000,
   });
@@ -111,13 +114,14 @@ export function setOnboardingCookies(res, onboardingToken, config = env) {
 
 export function setSessionCookies(res, { accessToken, refreshToken }, config = env) {
   const csrf = generateOpaqueToken(24);
-  res.clearCookie(COOKIES.ONBOARDING, cookieBase(config));
-  res.cookie(COOKIES.ACCESS, accessToken, { ...cookieBase(config), maxAge: 15 * 60 * 1000 });
-  res.cookie(COOKIES.REFRESH, refreshToken, { ...cookieBase(config), maxAge: 7 * 24 * 60 * 60 * 1000 });
+  const base = cookieBase(config);
+  res.clearCookie(COOKIES.ONBOARDING, base);
+  res.cookie(COOKIES.ACCESS, accessToken, { ...base, maxAge: 15 * 60 * 1000 });
+  res.cookie(COOKIES.REFRESH, refreshToken, { ...base, maxAge: 7 * 24 * 60 * 60 * 1000 });
   res.cookie(COOKIES.CSRF, csrf, {
     httpOnly: false,
-    secure: cookieBase(config).secure,
-    sameSite: 'strict',
+    secure: base.secure,
+    sameSite: base.sameSite,
     path: '/',
     maxAge: 7 * 24 * 60 * 60 * 1000,
   });
@@ -129,7 +133,7 @@ export function clearAuthCookies(res, config = env) {
   res.clearCookie(COOKIES.ONBOARDING, base);
   res.clearCookie(COOKIES.ACCESS, base);
   res.clearCookie(COOKIES.REFRESH, base);
-  res.clearCookie(COOKIES.CSRF, { httpOnly: false, secure: base.secure, sameSite: 'strict', path: '/' });
+  res.clearCookie(COOKIES.CSRF, { httpOnly: false, secure: base.secure, sameSite: base.sameSite, path: '/' });
 }
 
 export function denyKey(jti) {

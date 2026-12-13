@@ -1,0 +1,117 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: psycbridge-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${PG_USER:-postgres}
+      POSTGRES_PASSWORD: ${PG_PASSWORD:-postgres_dev_password}
+      POSTGRES_DB: ${PG_DATABASE:-psycbridge}
+    ports:
+      - "${PG_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./psycbridge-schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${PG_USER:-postgres} -d ${PG_DATABASE:-psycbridge}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    container_name: psycbridge-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction"]
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: psycbridge-api
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    ports:
+      - "${PORT:-3000}:3000"
+    environment:
+      NODE_ENV: ${NODE_ENV:-production}
+      START_MODE: api
+      AUTO_INIT_DB: ${AUTO_INIT_DB:-true}
+      HOST: 0.0.0.0
+      PORT: 3000
+      DATABASE_URL: postgresql://${PG_USER:-postgres}:${PG_PASSWORD:-postgres_dev_password}@postgres:5432/${PG_DATABASE:-psycbridge}
+      PG_SSL: "false"
+      REDIS_URL: redis://redis:6379
+      WORKER_SOCKET_HOST: worker
+      WORKER_SOCKET_PORT: 4500
+      KYC_WORKER_MODE: queue
+      STORAGE_PROVIDER: ${STORAGE_PROVIDER:-local}
+      KYC_STORAGE_DIR: ./storage/kyc
+      JWT_SECRET: ${JWT_SECRET:-dev_compose_jwt_secret_minimum_32_characters_long}
+      OTP_HMAC_SECRET: ${OTP_HMAC_SECRET:-dev_compose_otp_hmac_secret_minimum_32_characters_long}
+      PII_ENCRYPTION_KEY: ${PII_ENCRYPTION_KEY:-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef}
+      COOKIE_SAMESITE: ${COOKIE_SAMESITE:-lax}
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      APP_PUBLIC_URL: ${APP_PUBLIC_URL:-http://localhost:3001}
+      API_PUBLIC_URL: ${API_PUBLIC_URL:-http://localhost:3000}
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://localhost:3001,http://localhost:5173}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-465}
+      SMTP_AUTH: ${SMTP_AUTH:-true}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASS: ${SMTP_PASS:-}
+      EMAIL_FROM: ${EMAIL_FROM:-"psycBridge" <no-reply@psycbridge.in>}
+      SMS_PROVIDER: ${SMS_PROVIDER:-none}
+      ADMIN_SEED_EMAIL: ${ADMIN_SEED_EMAIL:-}
+      ADMIN_SEED_PASSWORD: ${ADMIN_SEED_PASSWORD:-}
+    volumes:
+      - kyc_storage:/app/storage
+      - avatar_storage:/app/src/storage
+
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: psycbridge-worker
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      NODE_ENV: ${NODE_ENV:-production}
+      START_MODE: worker
+      DATABASE_URL: postgresql://${PG_USER:-postgres}:${PG_PASSWORD:-postgres_dev_password}@postgres:5432/${PG_DATABASE:-psycbridge}
+      PG_SSL: "false"
+      REDIS_URL: redis://redis:6379
+      WORKER_SOCKET_PORT: 4500
+      STORAGE_PROVIDER: ${STORAGE_PROVIDER:-local}
+      KYC_STORAGE_DIR: ./storage/kyc
+      JWT_SECRET: ${JWT_SECRET:-dev_compose_jwt_secret_minimum_32_characters_long}
+      OTP_HMAC_SECRET: ${OTP_HMAC_SECRET:-dev_compose_otp_hmac_secret_minimum_32_characters_long}
+      PII_ENCRYPTION_KEY: ${PII_ENCRYPTION_KEY:-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef}
+    volumes:
+      - kyc_storage:/app/storage
+      - avatar_storage:/app/src/storage
+    healthcheck:
+      disable: true
+
+volumes:
+  postgres_data:
+  redis_data:
+  kyc_storage:
+  avatar_storage:

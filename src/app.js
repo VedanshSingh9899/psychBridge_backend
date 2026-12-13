@@ -15,9 +15,12 @@ import { createCorsOptions, securityHeadersMiddleware } from './modules/professi
 
 const app = express();
 app.disable('x-powered-by');
+if (env.TRUST_PROXY !== false) {
+  app.set('trust proxy', env.TRUST_PROXY);
+}
 
 const PORT = Number(env.PORT || 3000);
-const HOST = env.HOST || "localhost";
+const HOST = env.HOST || "0.0.0.0";
 const API_PREFIX = env.API_PREFIX || "";
 
 // Core state
@@ -28,6 +31,7 @@ let isShuttingDown = false;
 app.use(securityHeadersMiddleware);
 app.use(cors(createCorsOptions(env)));
 app.use(express.json({ limit: '64kb' }));
+app.use(`${API_PREFIX}/avatars`, express.static('src/storage/processed'));
 app.use(`${API_PREFIX}/avatars`, express.static('storage/processed'));
 app.use(`${API_PREFIX}/avatars`, avatarRoutes);
 app.use(`${API_PREFIX}/auth`, auth);
@@ -35,14 +39,18 @@ app.use(`${API_PREFIX}/api/v1/professionals`, createProfessionalsRouter());
 app.use(`${API_PREFIX}/api/v1/admin`, createAdminRouter());
 
 app.get(`/`, (req, res) => {
-  console.log("there is a get request")
-  res.send(`Hello World!`)
-})
+  res.json({
+    success: true,
+    service: 'psycbridge-backend',
+    status: 'online',
+    healthUrl: `${API_PREFIX}/health`,
+  });
+});
 
-app.get(`${API_PREFIX}/health`, (req, res) => {
+function sendHealthResponse(_req, res) {
   const snap = health.snapshot();
   const healthy = snap.redis.status === 'CONNECTED' && snap.postgres.status === 'CONNECTED';
-  res.json({
+  res.status(200).json({
     success: true,
     status: healthy ? 'ok' : 'degraded',
     uptime: process.uptime(),
@@ -54,7 +62,13 @@ app.get(`${API_PREFIX}/health`, (req, res) => {
     workers: snap.workers,
     timestamp: snap.timestamp,
   });
-}) // for development only
+}
+
+app.get(`${API_PREFIX}/health`, sendHealthResponse);
+app.get(`/healthz`, sendHealthResponse);
+if (API_PREFIX) {
+  app.get(`${API_PREFIX}/healthz`, sendHealthResponse);
+}
 
 // Detailed health for internal / worker
 app.get(`${API_PREFIX}/health/detailed`, (req, res) => {

@@ -5,31 +5,64 @@ dotenv.config({
   path: path.join(import.meta.dirname, ".env"),
 });
 
+// Also allow root .env fallback when src/config/.env is not present (e.g. Docker Compose)
+dotenv.config({
+  path: path.resolve(import.meta.dirname, "..", "..", ".env"),
+});
+
+const nodeEnv = process.env.NODE_ENV || 'development';
+const isCloudOrProd = nodeEnv === 'production' || Boolean(process.env.RENDER) || Boolean(process.env.DOCKER);
+const defaultHost = process.env.HOST || (isCloudOrProd ? '0.0.0.0' : 'localhost');
+const defaultPort = Number(process.env.PORT) || 3000;
+
+const databaseUrl = (process.env.DATABASE_URL || '').trim();
+const urlRequiresSsl = /sslmode=(require|verify-ca|verify-full)|ssl=true/i.test(databaseUrl);
+const pgSsl =
+  process.env.PG_SSL !== undefined
+    ? process.env.PG_SSL === 'true'
+    : urlRequiresSsl;
+
+const rawSameSite = (process.env.COOKIE_SAMESITE || 'strict').trim().toLowerCase();
+const cookieSameSite = ['strict', 'lax', 'none'].includes(rawSameSite) ? rawSameSite : 'strict';
+
 export default {
-  PORT: process.env.PORT || 3000,
-  SERVER_PORT: process.env.PORT || 3000,
-  HOST: process.env.HOST || 'localhost',
+  NODE_ENV: nodeEnv,
+  START_MODE: (process.env.START_MODE || 'all').trim().toLowerCase(), // all | api | worker
+  AUTO_INIT_DB: process.env.AUTO_INIT_DB === 'true',
+
+  PORT: defaultPort,
+  SERVER_PORT: defaultPort,
+  HOST: defaultHost,
+  TRUST_PROXY:
+    process.env.TRUST_PROXY !== undefined
+      ? (process.env.TRUST_PROXY === 'true' ? 1 : process.env.TRUST_PROXY === 'false' ? false : Number(process.env.TRUST_PROXY) || 1)
+      : (isCloudOrProd ? 1 : false),
   API_PREFIX: process.env.API_PREFIX || '',
-  API_PUBLIC_URL: (process.env.API_PUBLIC_URL || `http://${process.env.HOST || 'localhost'}:${process.env.PORT || 3000}`).replace(/\/+$/, ''),
+  API_PUBLIC_URL: (
+    process.env.API_PUBLIC_URL ||
+    process.env.RENDER_EXTERNAL_URL ||
+    `http://${defaultHost === '0.0.0.0' ? 'localhost' : defaultHost}:${defaultPort}`
+  ).replace(/\/+$/, ''),
   APP_PUBLIC_URL: (process.env.APP_PUBLIC_URL || 'http://localhost:3001').replace(/\/+$/, ''),
-  NODE_ENV: process.env.NODE_ENV || 'development',
-  
+
+  DATABASE_URL: databaseUrl,
   PG_HOST: process.env.PG_HOST || 'localhost',
   PG_PORT: Number(process.env.PG_PORT) || 5432,
   PG_USER: process.env.PG_USER || 'postgres',
-  PG_PASSWORD: process.env.PG_PASSWORD || 'vedansh',
+  PG_PASSWORD: process.env.PG_PASSWORD || 'postgres',
   PG_DATABASE: process.env.PG_DATABASE || 'psycbridge',
-  PG_SSL: process.env.PG_SSL === 'true',
+  PG_SSL: pgSsl,
+  PG_SSL_REJECT_UNAUTHORIZED: process.env.PG_SSL_REJECT_UNAUTHORIZED === 'true',
   PG_POOL_MAX: Number(process.env.PG_POOL_MAX) || 10,
   PG_IDLE_TIMEOUT_MS: Number(process.env.PG_IDLE_TIMEOUT_MS) || 30000,
-  PG_CONN_TIMEOUT_MS: Number(process.env.PG_CONN_TIMEOUT_MS) || 2000,
+  PG_CONN_TIMEOUT_MS: Number(process.env.PG_CONN_TIMEOUT_MS) || 10000,
 
   REDIS_URL: process.env.REDIS_URL || 'redis://localhost:6379',
 
-  SMTP_HOST: process.env.SMTP_HOST ,
+  SMTP_HOST: process.env.SMTP_HOST,
   SMTP_AUTH: process.env.SMTP_AUTH || 'false',
   SMTP_USER: process.env.SMTP_USER,
-  SMTP_PASS: process.env.SMTP_PASS ,
+  SMTP_PASS: process.env.SMTP_PASS,
   SMTP_PORT: Number(process.env.SMTP_PORT) || 465,
 
   JWT_SECRET: process.env.JWT_SECRET || 'your_jwt_secret_key',
@@ -40,10 +73,11 @@ export default {
   // Cryptography & cookie security (REQUIRED in production)
   OTP_HMAC_SECRET: process.env.OTP_HMAC_SECRET || '',
   PII_ENCRYPTION_KEY: process.env.PII_ENCRYPTION_KEY || '',
-  COOKIE_SECURE: process.env.COOKIE_SECURE === 'true' || process.env.NODE_ENV === 'production',
+  COOKIE_SAMESITE: cookieSameSite,
+  COOKIE_SECURE: cookieSameSite === 'none' || process.env.COOKIE_SECURE === 'true' || nodeEnv === 'production',
   CORS_ALLOWED_ORIGINS: (process.env.CORS_ALLOWED_ORIGINS || 'http://localhost:3001,http://localhost:5173')
     .split(',')
-    .map((s) => s.trim())
+    .map((s) => s.trim().replace(/\/+$/, ''))
     .filter(Boolean),
 
   // OTP rules & delivery providers
