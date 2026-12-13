@@ -1,0 +1,374 @@
+// backend/src/modules/professionals/routes.js
+// Express router factory mounted at `/api/v1/professionals`.
+// Self-contained: supports cookie-based browser sessions (+ CSRF double-submit)
+// AND Authorization: Bearer tokens for standalone CLI / automated API testing.
+
+import { Router } from 'express';
+import env from '../../config/env.js';
+import { getPool } from '../../core/pgManager.js';
+import redisClient from '../../db/redis.js';
+import { createOtpDeliveryService } from '../../services/notifications/otpDelivery.service.js';
+import { createStorageProvider } from '../../services/storage/index.js';
+import { enqueueKycDocumentJob } from '../../worker/workers/kycDocument.worker.js';
+import {
+  createCsrfGuard,
+  createKycUploadMiddleware,
+  createRequireAuth,
+  createScopedRateLimiter,
+  requestMeta,
+  securityHeadersMiddleware,
+} from './middleware.js';
+import { createProfessionalsService } from './service.js';
+import {
+  clearAuthCookies,
+  COOKIES,
+  parseCookies,
+  setOnboardingCookies,
+  setSessionCookies,
+  verifyScopedJwt,
+} from './tokens.js';
+
+function asyncHandler(fn) {
+  return (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
+}
+
+function tryExtractOnboardingAccountId(req, config) {
+  const authHeader = req.headers.authorization || '';
+  const [scheme, bearer] = authHeader.split(' ');
+  const cookies = parseCookies(req.headers.cookie);
+  const raw = (scheme === 'Bearer' && bearer) || cookies[COOKIES.ONBOARDING] || cookies[COOKIES.ACCESS];
+  if (!raw) return null;
+  try {
+    const decoded = verifyScopedJwt(raw, ['onboarding', 'session'], config);
+    return decoded.sub;
+  } catch {
+    return null;
+  }
+}
+
+export function createProfessionalsRouter(deps = {}) {
+  const config = deps.config || env;
+  const pool = deps.pool || getPool();
+  const kv = deps.kv || redisClient;
+  const storage = deps.storage || createStorageProvider(config);
+  const otpDelivery = deps.otpDelivery || createOtpDeliveryService(config);
+  const enqueueDocJob = deps.enqueueDocJob || enqueueKycDocumentJob;
+
+  const service = createProfessionalsService({
+    pool,
+    kv,
+    storage,
+    otpDelivery,
+    enqueueDocJob,
+    config,
+  });
+
+  const router = Router();
+  router.use(securityHeadersMiddleware);
+
+  const csrfGuard = createCsrfGuard(config);
+  const requireOnboardingOrSession = createRequireAuth({ kv, config, allowedScopes: ['onboarding', 'session'] });
+  const requireSession = createRequireAuth({ kv, config, allowedScopes: ['session'] });
+  const uploadSingleDoc = createKycUploadMiddleware(storage);
+
+  const otpLimiter = createScopedRateLimiter({ kv, bucket: 'pro-otp', max: 15, windowSec: 600, failClosed: true });
+  const authLimiter = createScopedRateLimiter({ kv, bucket: 'pro-auth', max: 25, windowSec: 600, failClosed: true });
+  const writeLimiter = createScopedRateLimiter({ kv, bucket: 'pro-write', max: 60, windowSec: 600, failClosed: false });
+
+  // ---- Step 1: Personal draft save / resume ----
+  router.post(
+    '/register/personal',
+    writeLimiter,
+    asyncHandler(async (req, res) => {
+      const existingId = tryExtractOnboardingAccountId(req, config);
+      const result = await service.upsertPersonalDraft(existingId, req.body, requestMeta(req));
+      const csrfToken = setOnboardingCookies(res, result.onboardingToken, config);
+      return res.status(result.resumed ? 200 : 201).json({
+        success: true,
+        data: {
+          draftId: result.draftId,
+          resumed: result.resumed,
+          verification: result.verification,
+          folderPreview: result.folderPreview,
+          maskedPhone: result.maskedPhone,
+          maskedEmail: result.maskedEmail,
+          onboardingToken: result.onboardingToken,
+          csrfToken,
+        },
+      });
+    }),
+  );
+
+  router.get(
+    '/register/draft',
+    requireOnboardingOrSession,
+    asyncHandler(async (req, res) => {
+      const data = await service.getDraft(req.actor.accountId);
+      return res.json({ success: true, data });
+    }),
+  );
+
+  // ---- Step 2: Email (mandatory for submit — 6-digit OTP + link) & Mobile (optional) OTP ----
+  router.post(
+    '/otp/send',
+    otpLimiter,
+    requireOnboardingOrSession,
+    csrfGuard,
+    asyncHandler(async (req, res) => {
+      const data = await service.sendRegistrationOtp(req.actor.accountId, req.body, requestMeta(req));
+      return res.json({ success: true, data });
+    }),
+  );
+
+  router.post(
+    '/otp/verify',
+    authLimiter,
+    requireOnboardingOrSession,
+    csrfGuard,
+    asyncHandler(async (req, res) => {
+      const data = await service.verifyRegistrationOtp(req.actor.accountId, req.body, requestMeta(req));
+      return res.json({ success: true, data });
+    }),
+  );
+
+  // Single-use Email Verification Link (GET for direct email click, POST for SPA/API)
+  router.get(
+    '/verify-email',
+    authLimiter,
+    asyncHandler(async (req, res) => {
+      const wantsHtml = String(req.headers.accept || '').includes('text/html') && req.query.format !== 'json';
+      try {
+        const data = await service.verifyEmailByLinkToken(req.query.token, requestMeta(req));
+        if (wantsHtml) {
+          const safeEmail = String(data.maskedEmail || '').replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+          res.setHeader('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'");
+          res.setHeader('Content-Type', 'text/html; charset=utf-8');
+          return res.status(200).send(
+            `<!doctype html><html><head><meta charset="utf-8"><title>Email Verified — psycBridge</title></head><body style="font-family:Inter,Arial,sans-serif;background:#F6F8FA;color:#0A2540;padding:48px 16px;"><div style="max-width:440px;margin:0 auto;background:#fff;border:1px solid #E2E8F0;border-radius:12px;padding:28px;"><p style="color:#0F5257;font-weight:700;font-size:13px;margin:0 0 8px;">psycBridge Practitioner Portal</p><h1 style="font-size:20px;margin:0 0 10px;">Email address verified</h1><p style="font-size:14px;color:#475569;line-height:1.5;margin:0;">Your email (${safeEmail}) has been confirmed. You may return to your registration tab to complete submission.</p></div></body></html>`,
+          );
+        }
+        return res.json({ success: true, data });
+      } catch (err) {
+        if (wantsHtml) {
+          const safeMsg = String(err.message || 'Verification failed.').replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+          res.setHeader('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'");
+          res.setHeader('Content-Type', 'text/html; charset=utf-8');
+          return res.status(err.statusCode || 400).send(
+            `<!doctype html><html><head><meta charset="utf-8"><title>Verification Failed — psycBridge</title></head><body style="font-family:Inter,Arial,sans-serif;background:#F6F8FA;color:#0A2540;padding:48px 16px;"><div style="max-width:440px;margin:0 auto;background:#fff;border:1px solid #FECACA;border-radius:12px;padding:28px;"><p style="color:#B91C1C;font-weight:700;font-size:13px;margin:0 0 8px;">Verification Failed</p><p style="font-size:14px;color:#334155;margin:0;">${safeMsg}</p></div></body></html>`,
+          );
+        }
+        throw err;
+      }
+    }),
+  );
+
+  router.post(
+    '/verify-email',
+    authLimiter,
+    asyncHandler(async (req, res) => {
+      const data = await service.verifyEmailByLinkToken(req.body?.token, requestMeta(req));
+      return res.json({ success: true, data });
+    }),
+  );
+
+  // ---- Step 3: Statutory license format + uniqueness pre-check ----
+  router.post(
+    '/verify-license-precheck',
+    writeLimiter,
+    requireOnboardingOrSession,
+    csrfGuard,
+    asyncHandler(async (req, res) => {
+      const data = await service.precheckLicense(req.actor.accountId, req.body);
+      return res.json({ success: true, data });
+    }),
+  );
+
+  // ---- Step 5A: KYC document upload / delete / private download ----
+  router.post(
+    '/documents/upload',
+    writeLimiter,
+    requireOnboardingOrSession,
+    csrfGuard,
+    uploadSingleDoc,
+    asyncHandler(async (req, res) => {
+      const docKind = req.body?.docKind || req.query?.docKind;
+      const data = await service.uploadDocument(
+        req.actor.accountId,
+        { docKind, file: req.file },
+        requestMeta(req),
+      );
+      return res.status(data.workerMode === 'queue' ? 202 : 201).json({ success: true, data });
+    }),
+  );
+
+  router.delete(
+    '/documents/:docId',
+    writeLimiter,
+    requireOnboardingOrSession,
+    csrfGuard,
+    asyncHandler(async (req, res) => {
+      const data = await service.deleteDocument(req.actor.accountId, req.params.docId, requestMeta(req));
+      return res.json({ success: true, data });
+    }),
+  );
+
+  router.get(
+    '/documents/:docId/download',
+    requireOnboardingOrSession,
+    asyncHandler(async (req, res) => {
+      const { stream, sizeBytes, mimeType, downloadFilename } = await service.downloadDocument(
+        req.actor,
+        req.params.docId,
+        requestMeta(req),
+      );
+      res.setHeader('Content-Type', mimeType);
+      res.setHeader('Content-Length', String(sizeBytes));
+      res.setHeader('Content-Disposition', `attachment; filename="${downloadFilename.replace(/"/g, '')}"`);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      stream.pipe(res);
+    }),
+  );
+
+  // ---- Step 5B: Submit full application -> issues Temporary Login ID (PB-PROV-XXXXXX) ----
+  router.post(
+    '/register/submit',
+    writeLimiter,
+    requireOnboardingOrSession,
+    csrfGuard,
+    asyncHandler(async (req, res) => {
+      const { receipt, tokens } = await service.submitApplication(req.actor.accountId, req.body, requestMeta(req));
+      const csrfToken = setSessionCookies(res, tokens, config);
+      return res.status(201).json({
+        success: true,
+        data: {
+          ...receipt,
+          tokens: {
+            accessToken: tokens.accessToken,
+            refreshToken: tokens.refreshToken,
+          },
+          csrfToken,
+        },
+      });
+    }),
+  );
+
+  // ---- Temporary Login ID (PB-PROV-XXXXXX) / Mobile / Email OTP Sign-In ----
+  router.post(
+    '/login/send-otp',
+    otpLimiter,
+    asyncHandler(async (req, res) => {
+      const data = await service.sendLoginOtp(req.body);
+      return res.json({ success: true, data });
+    }),
+  );
+
+  router.post(
+    '/login/verify-otp',
+    authLimiter,
+    asyncHandler(async (req, res) => {
+      const { user, tokens } = await service.verifyLoginOtp(req.body, requestMeta(req));
+      const csrfToken = setSessionCookies(res, tokens, config);
+      return res.json({
+        success: true,
+        data: {
+          user,
+          tokens: {
+            accessToken: tokens.accessToken,
+            refreshToken: tokens.refreshToken,
+          },
+          csrfToken,
+        },
+      });
+    }),
+  );
+
+  router.post(
+    '/refresh',
+    authLimiter,
+    asyncHandler(async (req, res) => {
+      const cookies = parseCookies(req.headers.cookie);
+      const rawRefresh = req.body?.refreshToken || cookies[COOKIES.REFRESH];
+      const { tokens } = await service.refreshSession(rawRefresh, requestMeta(req));
+      const csrfToken = setSessionCookies(res, tokens, config);
+      return res.json({
+        success: true,
+        data: {
+          tokens: {
+            accessToken: tokens.accessToken,
+            refreshToken: tokens.refreshToken,
+          },
+          csrfToken,
+        },
+      });
+    }),
+  );
+
+  router.post(
+    '/logout',
+    requireOnboardingOrSession,
+    csrfGuard,
+    asyncHandler(async (req, res) => {
+      const cookies = parseCookies(req.headers.cookie);
+      const rawRefresh = req.body?.refreshToken || cookies[COOKIES.REFRESH];
+      const data = await service.logoutSession(req.actor, rawRefresh, {
+        allDevices: Boolean(req.body?.allDevices),
+      });
+      clearAuthCookies(res, config);
+      return res.json({ success: true, data });
+    }),
+  );
+
+  // ---- Authenticated Profile, Application Status & DPDP Withdrawal ----
+  router.get(
+    '/me',
+    requireSession,
+    asyncHandler(async (req, res) => {
+      const data = await service.getMe(req.actor.accountId);
+      return res.json({ success: true, data });
+    }),
+  );
+
+  router.get(
+    '/application/status',
+    requireOnboardingOrSession,
+    asyncHandler(async (req, res) => {
+      const data = await service.getApplicationStatus(req.actor.accountId);
+      return res.json({ success: true, data });
+    }),
+  );
+
+  router.delete(
+    '/application',
+    requireOnboardingOrSession,
+    csrfGuard,
+    asyncHandler(async (req, res) => {
+      const data = await service.withdrawApplication(req.actor, requestMeta(req));
+      clearAuthCookies(res, config);
+      return res.json({ success: true, data });
+    }),
+  );
+
+  // Scoped structured JSON error serializer (never leaks stack traces)
+  router.use((err, _req, res, _next) => {
+    if (err?.name === 'MulterError') {
+      const message = err.code === 'LIMIT_FILE_SIZE' ? 'Uploaded file exceeds the 5 MB limit.' : err.message;
+      return res.status(400).json({ success: false, error: { code: err.code || 'UPLOAD_ERROR', message } });
+    }
+    const status = err?.statusCode || err?.status || 500;
+    const isServerErr = status >= 500;
+    return res.status(status).json({
+      success: false,
+      error: {
+        code: err?.code || (isServerErr ? 'INTERNAL_ERROR' : 'BAD_REQUEST'),
+        message: isServerErr && config.NODE_ENV === 'production' ? 'An unexpected server error occurred.' : err.message,
+        ...(err?.fields ? { fields: err.fields } : {}),
+        ...(err?.missingDocuments ? { missingDocuments: err.missingDocuments } : {}),
+        ...(err?.processingDocuments ? { processingDocuments: err.processingDocuments } : {}),
+        ...(err?.attemptsRemaining !== undefined ? { attemptsRemaining: err.attemptsRemaining } : {}),
+        ...(err?.retryAfterSec !== undefined ? { retryAfterSec: err.retryAfterSec } : {}),
+      },
+    });
+  });
+
+  return router;
+}

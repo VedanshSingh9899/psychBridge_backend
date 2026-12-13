@@ -1,0 +1,805 @@
+-- ============================================================================
+-- psycBridge — Complete Production PostgreSQL Schema (Built From Scratch)
+-- ============================================================================
+-- Architecture : Decoupled Backend API Service (PostgreSQL 16+ = Source of Truth,
+--                Redis 7+ = Ephemeral Queues, Presence, Rate Limits & Hashed OTPs)
+-- Security     : VibeSec Hardened — UUIDv4 PKs everywhere (anti-IDOR), hashed
+--                refresh token rotation, encrypted PII/KYC & chat columns,
+--                append-only audit trail, DPDP Act 2023 & MHCA 2017 compliant.
+--
+-- Run standalone:
+--   psql -h localhost -U postgres -d psycbridge -f backend/psycbridge-schema.sql
+-- ============================================================================
+
+BEGIN;
+
+CREATE EXTENSION IF NOT EXISTS "pgcrypto";
+CREATE EXTENSION IF NOT EXISTS "citext";
+
+-- ----------------------------------------------------------------------------
+-- Shared updated_at trigger helper
+-- ----------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION set_row_updated_at()
+RETURNS TRIGGER AS $$
+BEGIN
+  NEW.updated_at = now();
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+-- ============================================================================
+-- DOMAIN 1: ACCOUNTS, AUTH SESSIONS & IMMUTABLE SECURITY AUDIT
+-- ============================================================================
+
+CREATE TABLE IF NOT EXISTS accounts (
+  id                UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  primary_role      VARCHAR(24) NOT NULL
+                    CHECK (primary_role IN (
+                      'seeker',
+                      'listener',
+                      'practitioner',
+                      'coordinator',
+                      'clinical_reviewer',
+                      'super_admin'
+                    )),
+  email             CITEXT UNIQUE,
+  phone_e164        VARCHAR(16) UNIQUE
+                    CHECK (phone_e164 IS NULL OR phone_e164 ~ '^\+[1-9][0-9]{7,14}$'),
+  password_hash     TEXT,
+  auth_provider     VARCHAR(20) NOT NULL DEFAULT 'otp_only'
+                    CHECK (auth_provider IN ('otp_only', 'password', 'google')),
+  google_sub        VARCHAR(128) UNIQUE,
+  email_verified_at TIMESTAMPTZ,
+  phone_verified_at TIMESTAMPTZ,
+  status            VARCHAR(20) NOT NULL DEFAULT 'pending'
+                    CHECK (status IN ('pending', 'provisional', 'active', 'suspended', 'deactivated')),
+  last_login_at     TIMESTAMPTZ,
+  created_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+  -- At least one contact identifier or OAuth subject must exist for registered accounts
+  CONSTRAINT chk_accounts_identifier CHECK (
+    email IS NOT NULL OR phone_e164 IS NOT NULL OR google_sub IS NOT NULL
+  )
+);
+
+CREATE INDEX IF NOT EXISTS idx_accounts_role_status ON accounts(primary_role, status);
+
+DROP TRIGGER IF EXISTS trg_accounts_updated_at ON accounts;
+CREATE TRIGGER trg_accounts_updated_at
+  BEFORE UPDATE ON accounts
+  FOR EACH ROW EXECUTE FUNCTION set_row_updated_at();
+
+-- Refresh token rotation & session revocation (VibeSec: never store raw tokens)
+CREATE TABLE IF NOT EXISTS auth_sessions (
+  id                   UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  account_id           UUID NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+  token_family_id      UUID NOT NULL DEFAULT gen_random_uuid(),
+  refresh_token_sha256 CHAR(64) NOT NULL UNIQUE,
+  access_jti           UUID NOT NULL UNIQUE,
+  ip_hash              VARCHAR(64),
+  user_agent           VARCHAR(255),
+  expires_at           TIMESTAMPTZ NOT NULL,
+  revoked_at           TIMESTAMPTZ,
+  revoke_reason        VARCHAR(64),
+  created_at           TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_auth_sessions_account_active
+  ON auth_sessions(account_id, expires_at)
+  WHERE revoked_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_auth_sessions_family
+  ON auth_sessions(token_family_id);
+
+-- Persistent OTP & Email Verification Link records (NEVER stores plaintext OTPs or raw tokens)
+CREATE TABLE IF NOT EXISTS otp_verifications (
+  id                  UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  account_id          UUID REFERENCES accounts(id) ON DELETE CASCADE,
+  channel             VARCHAR(10) NOT NULL CHECK (channel IN ('email', 'phone')),
+  purpose             VARCHAR(24) NOT NULL CHECK (purpose IN ('register_email', 'register_phone', 'login')),
+  target_sha256       CHAR(64) NOT NULL,
+  target_masked       VARCHAR(120) NOT NULL,
+  otp_hmac            CHAR(64) NOT NULL,
+  verify_token_sha256 CHAR(64) UNIQUE,
+  attempts            SMALLINT NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+  max_attempts        SMALLINT NOT NULL DEFAULT 5 CHECK (max_attempts BETWEEN 1 AND 20),
+  status              VARCHAR(16) NOT NULL DEFAULT 'pending'
+                      CHECK (status IN ('pending', 'verified', 'expired', 'locked', 'superseded')),
+  delivery_mode       VARCHAR(16) NOT NULL DEFAULT 'live'
+                      CHECK (delivery_mode IN ('live', 'dev_console')),
+  delivery_provider   VARCHAR(24),
+  ip_hash             VARCHAR(64),
+  expires_at          TIMESTAMPTZ NOT NULL,
+  verified_at         TIMESTAMPTZ,
+  created_at          TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_otp_verifications_account_purpose
+  ON otp_verifications(account_id, purpose, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_otp_verifications_target_active
+  ON otp_verifications(target_sha256, purpose, created_at DESC)
+  WHERE status = 'pending';
+CREATE INDEX IF NOT EXISTS idx_otp_verifications_link_token
+  ON otp_verifications(verify_token_sha256)
+  WHERE verify_token_sha256 IS NOT NULL AND status = 'pending';
+
+-- Append-only security & coordinator break-glass audit log (zero chat bodies ever)
+CREATE TABLE IF NOT EXISTS audit_events (
+  id               UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  actor_account_id UUID REFERENCES accounts(id) ON DELETE SET NULL,
+  actor_role       VARCHAR(24) NOT NULL,
+  action           VARCHAR(80) NOT NULL,
+  target_type      VARCHAR(48) NOT NULL,
+  target_id        UUID,
+  reason           TEXT,
+  metadata         JSONB NOT NULL DEFAULT '{}'::jsonb,
+  ip_hash          VARCHAR(64),
+  created_at       TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_audit_events_created ON audit_events(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_audit_events_target ON audit_events(target_type, target_id);
+CREATE INDEX IF NOT EXISTS idx_audit_events_actor ON audit_events(actor_account_id, created_at DESC);
+
+-- ============================================================================
+-- DOMAIN 2: SEEKER ZERO-FRICTION ANONYMOUS ENTRY & POST-HELP CLAIM
+-- ============================================================================
+
+CREATE TABLE IF NOT EXISTS seeker_devices (
+  id                        UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  device_fingerprint_sha256 CHAR(64) NOT NULL UNIQUE,
+  current_alias             VARCHAR(32) NOT NULL
+                            CHECK (length(btrim(current_alias)) BETWEEN 2 AND 32),
+  preferred_lang            VARCHAR(16) NOT NULL DEFAULT 'hi',
+  gender_pref               VARCHAR(20)
+                            CHECK (gender_pref IS NULL OR gender_pref IN ('any', 'female', 'male', 'nonbinary')),
+  claimed_account_id        UUID REFERENCES accounts(id) ON DELETE SET NULL,
+  last_free_session_at      TIMESTAMPTZ,
+  is_blocked                BOOLEAN NOT NULL DEFAULT FALSE,
+  blocked_reason            VARCHAR(120),
+  created_at                TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at                TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_seeker_devices_claimed
+  ON seeker_devices(claimed_account_id)
+  WHERE claimed_account_id IS NOT NULL;
+
+DROP TRIGGER IF EXISTS trg_seeker_devices_updated_at ON seeker_devices;
+CREATE TRIGGER trg_seeker_devices_updated_at
+  BEFORE UPDATE ON seeker_devices
+  FOR EACH ROW EXECUTE FUNCTION set_row_updated_at();
+
+CREATE TABLE IF NOT EXISTS seeker_profiles (
+  account_id             UUID PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+  display_alias          VARCHAR(32) NOT NULL,
+  preferred_languages    TEXT[] NOT NULL DEFAULT ARRAY['hi', 'en'],
+  gender_pref            VARCHAR(20)
+                         CHECK (gender_pref IS NULL OR gender_pref IN ('any', 'female', 'male', 'nonbinary')),
+  reminders_opt_in       BOOLEAN NOT NULL DEFAULT FALSE,
+  data_wipe_requested_at TIMESTAMPTZ,
+  created_at             TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at             TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+DROP TRIGGER IF EXISTS trg_seeker_profiles_updated_at ON seeker_profiles;
+CREATE TRIGGER trg_seeker_profiles_updated_at
+  BEFORE UPDATE ON seeker_profiles
+  FOR EACH ROW EXECUTE FUNCTION set_row_updated_at();
+
+-- ============================================================================
+-- DOMAIN 3: SUPERVISED PEER LISTENERS
+-- ============================================================================
+
+CREATE TABLE IF NOT EXISTS listener_profiles (
+  account_id            UUID PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+  display_alias         VARCHAR(40) NOT NULL UNIQUE,
+  languages             TEXT[] NOT NULL DEFAULT ARRAY['hi', 'en'],
+  supervisor_account_id UUID REFERENCES accounts(id) ON DELETE SET NULL,
+  availability_mode     VARCHAR(16) NOT NULL DEFAULT 'full'
+                        CHECK (availability_mode IN ('available', 'paused', 'full')),
+  daily_capacity        SMALLINT NOT NULL DEFAULT 5 CHECK (daily_capacity BETWEEN 0 AND 15),
+  total_sessions_count  INT NOT NULL DEFAULT 0,
+  is_approved           BOOLEAN NOT NULL DEFAULT FALSE,
+  created_at            TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at            TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+DROP TRIGGER IF EXISTS trg_listener_profiles_updated_at ON listener_profiles;
+CREATE TRIGGER trg_listener_profiles_updated_at
+  BEFORE UPDATE ON listener_profiles
+  FOR EACH ROW EXECUTE FUNCTION set_row_updated_at();
+
+-- ============================================================================
+-- DOMAIN 4: PRACTITIONER ONBOARDING, STATUTORY CREDENTIALS & KYC (INDIA)
+-- ============================================================================
+
+CREATE TABLE IF NOT EXISTS practitioner_profiles (
+  account_id             UUID PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+  application_code       VARCHAR(28) UNIQUE,          -- e.g. PB-APP-2026-4819
+  provisional_code       VARCHAR(24) UNIQUE,          -- e.g. #PB-PROV-4819
+  full_legal_name        VARCHAR(160) NOT NULL,
+  public_alias           VARCHAR(60),
+  dob                    DATE NOT NULL,
+  gender                 VARCHAR(32) NOT NULL,
+  base_state             VARCHAR(64) NOT NULL,
+  base_city              VARCHAR(80) NOT NULL,
+  geo_lat                NUMERIC(8, 5),
+  geo_lng                NUMERIC(8, 5),
+  linkedin_url           VARCHAR(255),
+  is_student_intern      BOOLEAN NOT NULL DEFAULT FALSE,
+  category               VARCHAR(80),
+  custom_category        VARCHAR(120),
+  languages              TEXT[] NOT NULL DEFAULT '{}',
+  focus_areas            TEXT[] NOT NULL DEFAULT '{}',
+  therapeutic_approaches TEXT[] NOT NULL DEFAULT '{}',
+  consultation_mode      VARCHAR(24) NOT NULL DEFAULT 'online_chat_audio'
+                         CHECK (consultation_mode IN ('online_chat_audio', 'online_video', 'in_person', 'hybrid')),
+  session_fee_inr        INT NOT NULL DEFAULT 0
+                         CHECK (session_fee_inr BETWEEN 0 AND 20000),
+  opt_in_talk_now        BOOLEAN NOT NULL DEFAULT TRUE,
+  short_bio              VARCHAR(500),
+  payout_upi_encrypted   TEXT,
+  payout_verified        BOOLEAN NOT NULL DEFAULT FALSE,
+  verification_stage     VARCHAR(28) NOT NULL DEFAULT 'draft'
+                         CHECK (verification_stage IN (
+                           'draft',
+                           'submitted',
+                           'in_review',
+                           'onboarding_call',
+                           'verified',
+                           'changes_requested',
+                           'rejected',
+                           'expired_license'
+                         )),
+  is_publicly_listed     BOOLEAN NOT NULL DEFAULT FALSE,
+  availability_mode      VARCHAR(20) NOT NULL DEFAULT 'offline'
+                         CHECK (availability_mode IN ('offline', 'available', 'scheduled_only', 'paused', 'full')),
+  submitted_at           TIMESTAMPTZ,
+  verified_at            TIMESTAMPTZ,
+  created_at             TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at             TIMESTAMPTZ NOT NULL DEFAULT now(),
+  CONSTRAINT chk_public_listing_requires_verified CHECK (
+    is_publicly_listed = FALSE OR verification_stage = 'verified'
+  ),
+  CONSTRAINT chk_submitted_requires_category CHECK (
+    verification_stage = 'draft' OR (category IS NOT NULL AND btrim(category) <> '')
+  )
+);
+
+CREATE INDEX IF NOT EXISTS idx_practitioner_stage ON practitioner_profiles(verification_stage, submitted_at);
+CREATE INDEX IF NOT EXISTS idx_practitioner_public_search
+  ON practitioner_profiles(base_state, session_fee_inr)
+  WHERE is_publicly_listed = TRUE;
+CREATE INDEX IF NOT EXISTS idx_practitioner_languages ON practitioner_profiles USING GIN (languages);
+CREATE INDEX IF NOT EXISTS idx_practitioner_focus ON practitioner_profiles USING GIN (focus_areas);
+
+DROP TRIGGER IF EXISTS trg_practitioner_profiles_updated_at ON practitioner_profiles;
+CREATE TRIGGER trg_practitioner_profiles_updated_at
+  BEFORE UPDATE ON practitioner_profiles
+  FOR EACH ROW EXECUTE FUNCTION set_row_updated_at();
+
+CREATE TABLE IF NOT EXISTS practitioner_credentials (
+  id                       UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  practitioner_id          UUID NOT NULL UNIQUE REFERENCES practitioner_profiles(account_id) ON DELETE CASCADE,
+  statutory_group          VARCHAR(24) NOT NULL
+                           CHECK (statutory_group IN ('NMC', 'RCI', 'NCAHP_OR_ALLIED', 'STUDENT_SUPERVISED')),
+  highest_qualification    VARCHAR(120) NOT NULL,
+  custom_qualification     VARCHAR(160),
+  university_name          VARCHAR(200) NOT NULL,
+  qualifying_year          SMALLINT NOT NULL CHECK (qualifying_year BETWEEN 1965 AND 2035),
+  degree_mode              VARCHAR(28) NOT NULL DEFAULT 'regular'
+                           CHECK (degree_mode IN ('regular', 'distance_or_part_time')),
+  experience_years         SMALLINT NOT NULL DEFAULT 0 CHECK (experience_years BETWEEN 0 AND 60),
+  license_number           VARCHAR(64),
+  state_medical_council    VARCHAR(120),
+  license_registered_year  SMALLINT CHECK (license_registered_year IS NULL OR license_registered_year BETWEEN 1965 AND 2035),
+  license_valid_until_year SMALLINT CHECK (license_valid_until_year IS NULL OR license_valid_until_year BETWEEN 2024 AND 2050),
+  license_expires_on       DATE,
+  supervisor_name          VARCHAR(160),
+  supervisor_credential    VARCHAR(160),
+  association_membership   VARCHAR(160),
+  has_indemnity_insurance  BOOLEAN NOT NULL DEFAULT FALSE,
+  indemnity_policy_no      VARCHAR(100),
+  psv_status               VARCHAR(24) NOT NULL DEFAULT 'pending'
+                           CHECK (psv_status IN ('pending', 'matched', 'mismatch', 'manual_override', 'expired')),
+  psv_checked_at           TIMESTAMPTZ,
+  psv_reference_note       TEXT,
+  created_at               TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at               TIMESTAMPTZ NOT NULL DEFAULT now(),
+  -- Enforce statutory rules at DB level:
+  -- 1. NMC psychiatrists MUST have license_number + state_medical_council + registered year
+  -- 2. RCI clinical psychologists MUST have CRR license_number + valid_until_year
+  -- 3. Supervised students MUST have supervisor_name + supervisor_credential
+  CONSTRAINT chk_statutory_requirements CHECK (
+    (statutory_group = 'NMC' AND license_number IS NOT NULL AND state_medical_council IS NOT NULL AND license_registered_year IS NOT NULL)
+    OR (statutory_group = 'RCI' AND license_number IS NOT NULL AND license_valid_until_year IS NOT NULL)
+    OR (statutory_group = 'STUDENT_SUPERVISED' AND supervisor_name IS NOT NULL AND supervisor_credential IS NOT NULL)
+    OR (statutory_group = 'NCAHP_OR_ALLIED')
+  )
+);
+
+-- Prevent two accounts from claiming the same RCI CRR or State Medical Council license
+CREATE UNIQUE INDEX IF NOT EXISTS uq_practitioner_statutory_license
+  ON practitioner_credentials (
+    statutory_group,
+    upper(btrim(license_number)),
+    coalesce(upper(btrim(state_medical_council)), '')
+  )
+  WHERE license_number IS NOT NULL AND btrim(license_number) <> '';
+
+DROP TRIGGER IF EXISTS trg_practitioner_credentials_updated_at ON practitioner_credentials;
+CREATE TRIGGER trg_practitioner_credentials_updated_at
+  BEFORE UPDATE ON practitioner_credentials
+  FOR EACH ROW EXECUTE FUNCTION set_row_updated_at();
+
+-- Separates encrypted private residential KYC address from optional public clinic address
+CREATE TABLE IF NOT EXISTS practitioner_addresses (
+  id               UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  practitioner_id  UUID NOT NULL REFERENCES practitioner_profiles(account_id) ON DELETE CASCADE,
+  address_kind     VARCHAR(20) NOT NULL
+                   CHECK (address_kind IN ('residential_kyc', 'practice_clinic')),
+  practice_setting VARCHAR(24) NOT NULL
+                   CHECK (practice_setting IN ('online_home', 'private_clinic', 'hospital_opd', 'institution_ngo')),
+  clinic_name      VARCHAR(160),
+  line1_encrypted  TEXT NOT NULL,
+  line2_encrypted  TEXT,
+  city             VARCHAR(80) NOT NULL,
+  state            VARCHAR(64) NOT NULL,
+  pincode          CHAR(6) NOT NULL CHECK (pincode ~ '^[1-9][0-9]{5}$'),
+  is_public        BOOLEAN NOT NULL DEFAULT FALSE,
+  created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+  UNIQUE (practitioner_id, address_kind),
+  -- Residential KYC address can NEVER be marked public
+  CONSTRAINT chk_residential_never_public CHECK (
+    address_kind <> 'residential_kyc' OR is_public = FALSE
+  )
+);
+
+DROP TRIGGER IF EXISTS trg_practitioner_addresses_updated_at ON practitioner_addresses;
+CREATE TRIGGER trg_practitioner_addresses_updated_at
+  BEFORE UPDATE ON practitioner_addresses
+  FOR EACH ROW EXECUTE FUNCTION set_row_updated_at();
+
+-- Private local-vault / future India-region KMS-encrypted KYC document metadata
+-- (VibeSec: UUID object keys, magic-byte verified by kycDocument.worker.js)
+CREATE TABLE IF NOT EXISTS practitioner_documents (
+  id                 UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  practitioner_id    UUID NOT NULL REFERENCES practitioner_profiles(account_id) ON DELETE CASCADE,
+  doc_kind           VARCHAR(24) NOT NULL
+                     CHECK (doc_kind IN (
+                       'govt_id',
+                       'degree',
+                       'license',
+                       'signature',
+                       'clinic_proof',
+                       'supporting_doc'
+                     )),
+  storage_provider   VARCHAR(16) NOT NULL DEFAULT 'local'
+                     CHECK (storage_provider IN ('local', 's3', 'gcs')),
+  storage_bucket     VARCHAR(80) NOT NULL DEFAULT 'local-kyc-vault',
+  storage_object_key VARCHAR(255) NOT NULL UNIQUE,
+  original_filename  VARCHAR(180) NOT NULL,
+  mime_type          VARCHAR(64) NOT NULL
+                     CHECK (mime_type IN ('application/pdf', 'image/jpeg', 'image/png')),
+  size_bytes         INT NOT NULL CHECK (size_bytes > 0 AND size_bytes <= 5242880),
+  sha256_checksum    CHAR(64),
+  kms_key_id         VARCHAR(128),
+  processing_status  VARCHAR(24) NOT NULL DEFAULT 'queued'
+                     CHECK (processing_status IN (
+                       'queued',
+                       'processing',
+                       'stored',
+                       'rejected_invalid_file',
+                       'failed'
+                     )),
+  processing_error   VARCHAR(255),
+  processed_at       TIMESTAMPTZ,
+  review_status      VARCHAR(20) NOT NULL DEFAULT 'pending'
+                     CHECK (review_status IN ('pending', 'approved', 'rejected')),
+  rejection_note     VARCHAR(255),
+  uploaded_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+  deleted_at         TIMESTAMPTZ,
+  CONSTRAINT chk_signature_image_and_size CHECK (
+    doc_kind <> 'signature'
+    OR (mime_type IN ('image/jpeg', 'image/png') AND size_bytes <= 2097152)
+  ),
+  CONSTRAINT chk_stored_doc_has_checksum CHECK (
+    processing_status <> 'stored' OR sha256_checksum IS NOT NULL
+  )
+);
+
+CREATE INDEX IF NOT EXISTS idx_practitioner_docs_processing
+  ON practitioner_documents(processing_status, uploaded_at)
+  WHERE deleted_at IS NULL AND processing_status IN ('queued', 'processing');
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_active_doc_per_kind
+  ON practitioner_documents(practitioner_id, doc_kind)
+  WHERE deleted_at IS NULL AND processing_status <> 'rejected_invalid_file';
+
+-- Immutable legal attestations (Good Standing, MHCA 2017, Telemedicine, DPDP Act 2023)
+CREATE TABLE IF NOT EXISTS practitioner_consents (
+  id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  practitioner_id UUID NOT NULL REFERENCES practitioner_profiles(account_id) ON DELETE CASCADE,
+  consent_type    VARCHAR(48) NOT NULL
+                  CHECK (consent_type IN (
+                    'good_standing_no_sanctions',
+                    'mhca_telemedicine_dpdp_2023'
+                  )),
+  policy_version  VARCHAR(24) NOT NULL,
+  accepted        BOOLEAN NOT NULL CHECK (accepted = TRUE),
+  ip_hash         VARCHAR(64),
+  user_agent      VARCHAR(255),
+  accepted_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_practitioner_consents_owner
+  ON practitioner_consents(practitioner_id, consent_type);
+
+-- Clinical Quality Board review & onboarding call log
+CREATE TABLE IF NOT EXISTS verification_reviews (
+  id                  UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  practitioner_id     UUID NOT NULL REFERENCES practitioner_profiles(account_id) ON DELETE CASCADE,
+  reviewer_account_id UUID REFERENCES accounts(id) ON DELETE SET NULL,
+  decision            VARCHAR(28) NOT NULL
+                      CHECK (decision IN (
+                        'queued',
+                        'in_review',
+                        'call_scheduled',
+                        'approved',
+                        'changes_requested',
+                        'rejected',
+                        'suspended'
+                      )),
+  internal_notes      TEXT,
+  applicant_feedback  TEXT,
+  created_at          TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_verification_reviews_practitioner
+  ON verification_reviews(practitioner_id, created_at DESC);
+
+-- ============================================================================
+-- DOMAIN 5: LIVE "TALK NOW" CASES, TRIAGE, SESSIONS & AUTO-BURN CHAT
+-- ============================================================================
+
+CREATE TABLE IF NOT EXISTS support_cases (
+  id                    UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  seeker_device_id      UUID REFERENCES seeker_devices(id) ON DELETE SET NULL,
+  seeker_account_id     UUID REFERENCES accounts(id) ON DELETE SET NULL,
+  owner_responder_id    UUID REFERENCES accounts(id) ON DELETE SET NULL,
+  seeker_alias          VARCHAR(32) NOT NULL,
+  lang                  VARCHAR(16) NOT NULL DEFAULT 'hi',
+  gender_pref           VARCHAR(20)
+                        CHECK (gender_pref IS NULL OR gender_pref IN ('any', 'female', 'male', 'nonbinary')),
+  risk_level            VARCHAR(16) NOT NULL DEFAULT 'low'
+                        CHECK (risk_level IN ('low', 'medium', 'high', 'critical_sos')),
+  triage_unsafe_self    VARCHAR(12)
+                        CHECK (triage_unsafe_self IS NULL OR triage_unsafe_self IN ('yes', 'no', 'skip')),
+  status                VARCHAR(20) NOT NULL DEFAULT 'queued'
+                        CHECK (status IN (
+                          'queued',
+                          'sos_routed',
+                          'in_session',
+                          'post_help',
+                          'owned',
+                          'referring',
+                          'closed',
+                          'stuck'
+                        )),
+  referral_hop_count    SMALLINT NOT NULL DEFAULT 0
+                        CHECK (referral_hop_count BETWEEN 0 AND 3),
+  active_session_id     UUID,
+  created_at            TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at            TIMESTAMPTZ NOT NULL DEFAULT now(),
+  CONSTRAINT chk_case_has_seeker CHECK (
+    seeker_device_id IS NOT NULL OR seeker_account_id IS NOT NULL
+  )
+);
+
+CREATE INDEX IF NOT EXISTS idx_support_cases_queue
+  ON support_cases(status, risk_level, created_at)
+  WHERE status IN ('queued', 'in_session', 'stuck');
+CREATE INDEX IF NOT EXISTS idx_support_cases_owner
+  ON support_cases(owner_responder_id, updated_at DESC)
+  WHERE owner_responder_id IS NOT NULL;
+
+DROP TRIGGER IF EXISTS trg_support_cases_updated_at ON support_cases;
+CREATE TRIGGER trg_support_cases_updated_at
+  BEFORE UPDATE ON support_cases
+  FOR EACH ROW EXECUTE FUNCTION set_row_updated_at();
+
+CREATE TABLE IF NOT EXISTS talk_sessions (
+  id                    UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  case_id               UUID NOT NULL REFERENCES support_cases(id) ON DELETE CASCADE,
+  responder_account_id  UUID NOT NULL REFERENCES accounts(id) ON DELETE RESTRICT,
+  responder_role        VARCHAR(20) NOT NULL
+                        CHECK (responder_role IN ('listener', 'practitioner')),
+  session_kind          VARCHAR(20) NOT NULL DEFAULT 'free_talk_now'
+                        CHECK (session_kind IN ('free_talk_now', 'followup_paid', 'pro_bono')),
+  channel               VARCHAR(16) NOT NULL DEFAULT 'chat'
+                        CHECK (channel IN ('chat', 'audio', 'video')),
+  wrap_at_sec           INT NOT NULL DEFAULT 480,
+  hard_close_at_sec     INT NOT NULL DEFAULT 600,
+  started_at            TIMESTAMPTZ NOT NULL DEFAULT now(),
+  ended_at              TIMESTAMPTZ,
+  duration_sec          INT CHECK (duration_sec IS NULL OR duration_sec BETWEEN 0 AND 10800),
+  seeker_helped_vote    BOOLEAN,
+  supervisor_pinged_at  TIMESTAMPTZ
+);
+
+CREATE INDEX IF NOT EXISTS idx_talk_sessions_case ON talk_sessions(case_id, started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_talk_sessions_responder ON talk_sessions(responder_account_id, started_at DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_one_open_session_per_case
+  ON talk_sessions(case_id)
+  WHERE ended_at IS NULL;
+
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint WHERE conname = 'fk_support_cases_active_session'
+  ) THEN
+    ALTER TABLE support_cases
+      ADD CONSTRAINT fk_support_cases_active_session
+      FOREIGN KEY (active_session_id) REFERENCES talk_sessions(id) ON DELETE SET NULL;
+  END IF;
+END $$;
+
+-- AES-256-GCM encrypted messages with 48-hour ephemeral auto-burn
+CREATE TABLE IF NOT EXISTS session_messages (
+  id             UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  session_id     UUID NOT NULL REFERENCES talk_sessions(id) ON DELETE CASCADE,
+  sender_type    VARCHAR(16) NOT NULL
+                 CHECK (sender_type IN ('seeker', 'responder', 'system')),
+  ciphertext_b64 TEXT NOT NULL,
+  iv_b64         VARCHAR(64) NOT NULL,
+  auth_tag_b64   VARCHAR(64) NOT NULL,
+  created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+  expires_at     TIMESTAMPTZ NOT NULL DEFAULT now() + INTERVAL '48 hours'
+);
+
+CREATE INDEX IF NOT EXISTS idx_session_messages_timeline
+  ON session_messages(session_id, created_at ASC);
+CREATE INDEX IF NOT EXISTS idx_session_messages_burn
+  ON session_messages(expires_at);
+
+CREATE TABLE IF NOT EXISTS safety_reports (
+  id                     UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  case_id                UUID REFERENCES support_cases(id) ON DELETE SET NULL,
+  session_id             UUID REFERENCES talk_sessions(id) ON DELETE SET NULL,
+  reported_by_account_id UUID REFERENCES accounts(id) ON DELETE SET NULL,
+  report_kind            VARCHAR(24) NOT NULL
+                         CHECK (report_kind IN ('spam_abuse', 'crisis_sos', 'boundary_breach')),
+  summary                VARCHAR(500) NOT NULL,
+  resolved_at            TIMESTAMPTZ,
+  resolved_by_account_id UUID REFERENCES accounts(id) ON DELETE SET NULL,
+  created_at             TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_safety_reports_open
+  ON safety_reports(created_at DESC)
+  WHERE resolved_at IS NULL;
+
+-- ============================================================================
+-- DOMAIN 6: PRIVATE SOAP NOTES & CONSENT-GATED CARE BRIEFS
+-- ============================================================================
+
+-- Visible ONLY to author_account_id (strict data-layer IDOR check required)
+CREATE TABLE IF NOT EXISTS clinician_case_notes (
+  id                UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  case_id           UUID NOT NULL REFERENCES support_cases(id) ON DELETE CASCADE,
+  session_id        UUID REFERENCES talk_sessions(id) ON DELETE SET NULL,
+  author_account_id UUID NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+  note_ciphertext   TEXT NOT NULL,
+  iv_b64            VARCHAR(64) NOT NULL,
+  auth_tag_b64      VARCHAR(64) NOT NULL,
+  created_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at        TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_clinician_notes_owner
+  ON clinician_case_notes(author_account_id, case_id, created_at DESC);
+
+DROP TRIGGER IF EXISTS trg_clinician_notes_updated_at ON clinician_case_notes;
+CREATE TRIGGER trg_clinician_notes_updated_at
+  BEFORE UPDATE ON clinician_case_notes
+  FOR EACH ROW EXECUTE FUNCTION set_row_updated_at();
+
+-- 5-line structured handoff brief: requires 1-tap seeker consent, burns at 7d or 5 reads
+CREATE TABLE IF NOT EXISTS care_briefs (
+  id                           UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  case_id                      UUID NOT NULL REFERENCES support_cases(id) ON DELETE CASCADE,
+  created_by_account_id        UUID NOT NULL REFERENCES accounts(id) ON DELETE RESTRICT,
+  seeker_consent_granted       BOOLEAN NOT NULL DEFAULT FALSE,
+  seeker_consented_at          TIMESTAMPTZ,
+  presenting_summary_encrypted TEXT NOT NULL,
+  iv_b64                       VARCHAR(64) NOT NULL,
+  auth_tag_b64                 VARCHAR(64) NOT NULL,
+  risk_level                   VARCHAR(16) NOT NULL
+                               CHECK (risk_level IN ('low', 'medium', 'high')),
+  phq9_score                   SMALLINT CHECK (phq9_score IS NULL OR phq9_score BETWEEN 0 AND 27),
+  gad7_score                   SMALLINT CHECK (gad7_score IS NULL OR gad7_score BETWEEN 0 AND 21),
+  lang_pref                    VARCHAR(16),
+  gender_pref                  VARCHAR(20),
+  read_count                   SMALLINT NOT NULL DEFAULT 0 CHECK (read_count >= 0),
+  max_reads                    SMALLINT NOT NULL DEFAULT 5 CHECK (max_reads BETWEEN 1 AND 10),
+  expires_at                   TIMESTAMPTZ NOT NULL DEFAULT now() + INTERVAL '7 days',
+  burned_at                    TIMESTAMPTZ,
+  created_at                   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_care_briefs_case ON care_briefs(case_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_care_briefs_expiry
+  ON care_briefs(expires_at)
+  WHERE burned_at IS NULL;
+
+-- ============================================================================
+-- DOMAIN 7: CARE GRAPH (CIRCLES MAX 10, REFERRALS MAX 3 HOPS) & BOOKINGS
+-- ============================================================================
+
+CREATE TABLE IF NOT EXISTS practitioner_circles (
+  owner_practitioner_id UUID NOT NULL REFERENCES practitioner_profiles(account_id) ON DELETE CASCADE,
+  peer_practitioner_id  UUID NOT NULL REFERENCES practitioner_profiles(account_id) ON DELETE CASCADE,
+  trust_note            VARCHAR(160),
+  created_at            TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (owner_practitioner_id, peer_practitioner_id),
+  CONSTRAINT chk_no_self_circle CHECK (owner_practitioner_id <> peer_practitioner_id)
+);
+
+-- Enforce max 10 peers per practitioner circle atomically
+CREATE OR REPLACE FUNCTION enforce_circle_peer_cap()
+RETURNS TRIGGER AS $$
+DECLARE
+  peer_cnt INT;
+BEGIN
+  SELECT COUNT(*) INTO peer_cnt
+  FROM practitioner_circles
+  WHERE owner_practitioner_id = NEW.owner_practitioner_id;
+
+  IF peer_cnt >= 10 THEN
+    RAISE EXCEPTION 'CIRCLE_CAP_EXCEEDED: A practitioner circle can have at most 10 trusted peers';
+  END IF;
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_enforce_circle_cap ON practitioner_circles;
+CREATE TRIGGER trg_enforce_circle_cap
+  BEFORE INSERT ON practitioner_circles
+  FOR EACH ROW EXECUTE FUNCTION enforce_circle_peer_cap();
+
+CREATE TABLE IF NOT EXISTS case_referrals (
+  id                              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  case_id                         UUID NOT NULL REFERENCES support_cases(id) ON DELETE CASCADE,
+  brief_id                        UUID REFERENCES care_briefs(id) ON DELETE SET NULL,
+  from_practitioner_id            UUID NOT NULL REFERENCES practitioner_profiles(account_id) ON DELETE RESTRICT,
+  to_practitioner_id              UUID NOT NULL REFERENCES practitioner_profiles(account_id) ON DELETE RESTRICT,
+  suggested_third_practitioner_id UUID REFERENCES practitioner_profiles(account_id) ON DELETE SET NULL,
+  hop_number                      SMALLINT NOT NULL CHECK (hop_number BETWEEN 1 AND 3),
+  masked_preview                  VARCHAR(240) NOT NULL,
+  status                          VARCHAR(20) NOT NULL DEFAULT 'pending'
+                                  CHECK (status IN (
+                                    'pending',
+                                    'accepted',
+                                    'declined',
+                                    'suggested_peer',
+                                    'expired',
+                                    'cancelled'
+                                  )),
+  responded_at                    TIMESTAMPTZ,
+  expires_at                      TIMESTAMPTZ NOT NULL DEFAULT now() + INTERVAL '24 hours',
+  created_at                      TIMESTAMPTZ NOT NULL DEFAULT now(),
+  CONSTRAINT chk_referral_distinct_peers CHECK (from_practitioner_id <> to_practitioner_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_case_referrals_inbound
+  ON case_referrals(to_practitioner_id, status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_case_referrals_case
+  ON case_referrals(case_id, created_at DESC);
+
+-- Atomic ownership transfer when target practitioner accepts a referral
+CREATE OR REPLACE FUNCTION accept_case_referral_atomic(
+  p_referral_id UUID,
+  p_acting_practitioner_id UUID
+) RETURNS UUID AS $$
+DECLARE
+  v_case_id UUID;
+  v_hop SMALLINT;
+BEGIN
+  UPDATE case_referrals
+  SET status = 'accepted',
+      responded_at = now()
+  WHERE id = p_referral_id
+    AND to_practitioner_id = p_acting_practitioner_id
+    AND status = 'pending'
+    AND expires_at > now()
+  RETURNING case_id, hop_number INTO v_case_id, v_hop;
+
+  IF v_case_id IS NULL THEN
+    RAISE EXCEPTION 'REFERRAL_NOT_ACCEPTABLE';
+  END IF;
+
+  -- Cancel any sibling pending referrals for the same case
+  UPDATE case_referrals
+  SET status = 'cancelled',
+      responded_at = now()
+  WHERE case_id = v_case_id
+    AND id <> p_referral_id
+    AND status = 'pending';
+
+  -- Transfer case ownership & increment hop counter atomically
+  UPDATE support_cases
+  SET owner_responder_id = p_acting_practitioner_id,
+      referral_hop_count = v_hop,
+      status = 'owned'
+  WHERE id = v_case_id
+    AND referral_hop_count < 3;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'MAX_REFERRAL_HOPS_REACHED';
+  END IF;
+
+  RETURN v_case_id;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TABLE IF NOT EXISTS practitioner_availability_slots (
+  id                UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  practitioner_id   UUID NOT NULL REFERENCES practitioner_profiles(account_id) ON DELETE CASCADE,
+  day_of_week       SMALLINT CHECK (day_of_week IS NULL OR day_of_week BETWEEN 0 AND 6),
+  specific_date     DATE,
+  start_time_ist    TIME NOT NULL,
+  end_time_ist      TIME NOT NULL,
+  slot_duration_min SMALLINT NOT NULL DEFAULT 45 CHECK (slot_duration_min IN (15, 30, 45, 60)),
+  modality          VARCHAR(24) NOT NULL
+                    CHECK (modality IN ('online_chat_audio', 'online_video', 'in_person', 'hybrid')),
+  is_active         BOOLEAN NOT NULL DEFAULT TRUE,
+  created_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+  CONSTRAINT chk_slot_day_or_date CHECK (
+    (day_of_week IS NOT NULL AND specific_date IS NULL)
+    OR (day_of_week IS NULL AND specific_date IS NOT NULL)
+  ),
+  CONSTRAINT chk_slot_time_order CHECK (end_time_ist > start_time_ist)
+);
+
+CREATE INDEX IF NOT EXISTS idx_availability_practitioner
+  ON practitioner_availability_slots(practitioner_id, is_active);
+
+CREATE TABLE IF NOT EXISTS consultation_bookings (
+  id                 UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  case_id            UUID REFERENCES support_cases(id) ON DELETE SET NULL,
+  seeker_account_id  UUID REFERENCES accounts(id) ON DELETE SET NULL,
+  seeker_device_id   UUID REFERENCES seeker_devices(id) ON DELETE SET NULL,
+  practitioner_id    UUID NOT NULL REFERENCES practitioner_profiles(account_id) ON DELETE RESTRICT,
+  scheduled_start_at TIMESTAMPTZ NOT NULL,
+  scheduled_end_at   TIMESTAMPTZ NOT NULL,
+  modality           VARCHAR(24) NOT NULL
+                     CHECK (modality IN ('online_chat_audio', 'online_video', 'in_person')),
+  fee_inr            INT NOT NULL DEFAULT 0 CHECK (fee_inr BETWEEN 0 AND 20000),
+  payment_mode       VARCHAR(28) NOT NULL DEFAULT 'direct_upi_zero_comm'
+                     CHECK (payment_mode IN ('pro_bono', 'direct_upi_zero_comm', 'gateway_escrow')),
+  payment_reference  VARCHAR(100),
+  status             VARCHAR(28) NOT NULL DEFAULT 'requested'
+                     CHECK (status IN (
+                       'requested',
+                       'confirmed',
+                       'completed',
+                       'cancelled_by_seeker',
+                       'cancelled_by_practitioner',
+                       'no_show'
+                     )),
+  created_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
+  CONSTRAINT chk_booking_window CHECK (scheduled_end_at > scheduled_start_at)
+);
+
+CREATE INDEX IF NOT EXISTS idx_bookings_practitioner_time
+  ON consultation_bookings(practitioner_id, scheduled_start_at)
+  WHERE status IN ('requested', 'confirmed');
+
+DROP TRIGGER IF EXISTS trg_bookings_updated_at ON consultation_bookings;
+CREATE TRIGGER trg_bookings_updated_at
+  BEFORE UPDATE ON consultation_bookings
+  FOR EACH ROW EXECUTE FUNCTION set_row_updated_at();
+
+COMMIT;
