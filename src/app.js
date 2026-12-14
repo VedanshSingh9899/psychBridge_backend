@@ -28,6 +28,16 @@ let socketClient = null;
 let serverInstance = null;
 let isShuttingDown = false;
 
+// Request logger (Render free tier has no built-in HTTP request logs)
+app.use((req, res, next) => {
+  if (req.path === '/health' || req.path === '/healthz' || req.path.endsWith('/health')) return next();
+  const start = Date.now();
+  res.on('finish', () => {
+    logger.info(`[REQ] ${req.method} ${req.originalUrl} ${res.statusCode} ${Date.now() - start}ms`);
+  });
+  next();
+});
+
 app.use(securityHeadersMiddleware);
 app.use(cors(createCorsOptions(env)));
 app.use(express.json({ limit: '64kb' }));
