@@ -11,8 +11,11 @@ import {
   verifyOtp,
   googleAuth,
   googleCallback,
+  googleStatus,
 } from '../controllers/auth.controller.js';
 import { authenticate } from '../middlewares/auth.middleware.js';
+import redisClient from '../db/redis.js';
+import { createScopedRateLimiter } from '../modules/professionals/middleware.js';
 
 const router = Router();
 //use to ofset otp
@@ -39,9 +42,18 @@ router.get('/me', authenticate, getMe);
 router.post('/forgot-password', forgotPassword);
 router.post('/reset-password', resetPassword);
 
-// Google OAuth — space reserved. Endpoints answer 501 GOOGLE_NOT_CONFIGURED /
-// GOOGLE_NOT_IMPLEMENTED until the env + service stubs are filled in.
-router.get('/google', googleAuth);
-router.get('/google/callback', googleCallback);
+// Google OAuth — Regular Users (Seekers) ONLY (blocked for admins & professionals).
+// Canonical routes live at /api/v1/seekers/auth/google*; these aliases share the exact same handlers.
+const googleOAuthLimiter = createScopedRateLimiter({
+  kv: redisClient,
+  bucket: 'seeker-oauth',
+  max: 30,
+  windowSec: 600,
+  failClosed: true,
+});
+router.get('/google/status', googleStatus);
+router.get('/google', googleOAuthLimiter, googleAuth);
+router.get('/google/start', googleOAuthLimiter, googleAuth);
+router.get('/google/callback', googleOAuthLimiter, googleCallback);
 
 export default router;

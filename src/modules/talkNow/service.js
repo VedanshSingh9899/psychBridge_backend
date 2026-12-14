@@ -144,7 +144,7 @@ export function createTalkNowService({ pool, kv, config = env }) {
     return accountId;
   }
 
-  async function join(body = {}) {
+  async function join(body = {}, { seekerAccountId = null } = {}) {
     const deviceUuid = String(body.device_uuid || '').trim();
     const lang = String(body.lang || 'hi').trim().toLowerCase();
     const nicknameInput = body.nickname ? String(body.nickname).trim().slice(0, 32) : '';
@@ -165,6 +165,17 @@ export function createTalkNowService({ pool, kv, config = env }) {
     try {
       await client.query('BEGIN');
 
+      // When the seeker is signed in via Google OAuth, prefer their saved display_alias
+      // unless they supplied an explicit nickname.
+      let signedInAlias = '';
+      if (seekerAccountId) {
+        const profRes = await client.query(
+          `SELECT display_alias FROM seeker_profiles WHERE account_id = $1 LIMIT 1`,
+          [seekerAccountId],
+        );
+        signedInAlias = String(profRes.rows[0]?.display_alias || '').trim().slice(0, 32);
+      }
+
       const devRes = await client.query(
         `SELECT id, current_alias, last_free_session_at, is_blocked
          FROM seeker_devices
@@ -179,7 +190,12 @@ export function createTalkNowService({ pool, kv, config = env }) {
       }
 
       if (!dev) {
-        const alias = nicknameInput.length >= 2 ? nicknameInput : randomAlias();
+        const alias =
+          nicknameInput.length >= 2
+            ? nicknameInput
+            : signedInAlias.length >= 2
+              ? signedInAlias
+              : randomAlias();
         const insDev = await client.query(
           `INSERT INTO seeker_devices (device_fingerprint_sha256, current_alias, preferred_lang, gender_pref)
            VALUES ($1, $2, $3, $4)
@@ -188,7 +204,12 @@ export function createTalkNowService({ pool, kv, config = env }) {
         );
         dev = insDev.rows[0];
       } else {
-        const nextAlias = nicknameInput.length >= 2 ? nicknameInput : dev.current_alias;
+        const nextAlias =
+          nicknameInput.length >= 2
+            ? nicknameInput
+            : signedInAlias.length >= 2
+              ? signedInAlias
+              : dev.current_alias;
         await client.query(
           `UPDATE seeker_devices
            SET current_alias = $2, preferred_lang = $3, gender_pref = COALESCE($4, gender_pref)
@@ -196,6 +217,15 @@ export function createTalkNowService({ pool, kv, config = env }) {
           [dev.id, nextAlias, lang, genderPref],
         );
         dev.current_alias = nextAlias;
+      }
+
+      if (seekerAccountId) {
+        await client.query(
+          `UPDATE seeker_devices
+           SET claimed_account_id = COALESCE(claimed_account_id, $2)
+           WHERE id = $1`,
+          [dev.id, seekerAccountId],
+        );
       }
 
       // Reuse an existing open queued/in_session case for this device instead of duplicating
@@ -235,6 +265,15 @@ export function createTalkNowService({ pool, kv, config = env }) {
           [dev.id, dev.current_alias, lang, genderPref],
         );
         caseRow = insCase.rows[0];
+      }
+
+      if (seekerAccountId && caseRow?.id) {
+        await client.query(
+          `UPDATE support_cases
+           SET seeker_account_id = COALESCE(seeker_account_id, $2)
+           WHERE id = $1`,
+          [caseRow.id, seekerAccountId],
+        );
       }
 
       const posRes = await client.query(

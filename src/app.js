@@ -11,6 +11,7 @@ import auth from './routes/auth.routes.js';
 import avatarRoutes from './routes/avatar.routes.js';
 import { createProfessionalsRouter } from './modules/professionals/routes.js';
 import { createAdminRouter } from './modules/admin/routes.js';
+import { createSeekersRouter } from './modules/seekers/routes.js';
 import { createTalkNowRouter } from './modules/talkNow/routes.js';
 import { createCorsOptions, securityHeadersMiddleware } from './modules/professionals/middleware.js';
 
@@ -48,6 +49,7 @@ app.use(`${API_PREFIX}/avatars`, avatarRoutes);
 app.use(`${API_PREFIX}/auth`, auth);
 app.use(`${API_PREFIX}/api/v1/professionals`, createProfessionalsRouter());
 app.use(`${API_PREFIX}/api/v1/admin`, createAdminRouter());
+app.use(`${API_PREFIX}/api/v1/seekers`, createSeekersRouter());
 app.use(`${API_PREFIX}/api/v1`, createTalkNowRouter());
 
 app.get(`/`, (req, res) => {

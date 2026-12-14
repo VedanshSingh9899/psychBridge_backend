@@ -104,6 +104,16 @@ services:
       - key: ADMIN_SEED_PASSWORD
         sync: false
 
+      # Google OAuth 2.0 (Regular users / seekers ONLY — blocked for admins & professionals)
+      - key: GOOGLE_CLIENT_ID
+        sync: false
+      - key: GOOGLE_CLIENT_SECRET
+        sync: false
+      - key: GOOGLE_REDIRECT_URI
+        sync: false
+      - key: GOOGLE_AUTH_PROMPT
+        value: select_account
+
   # ---------------------------------------------------------------------------
   # OPTIONAL: Dedicated Background Worker Service (Paid Render Plan + S3 Storage)
   # If you upgrade to a paid plan and switch STORAGE_PROVIDER=s3:

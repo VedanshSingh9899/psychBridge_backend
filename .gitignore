@@ -10,6 +10,8 @@ src/config/.env
 src/config/.env.*
 !src/config/.env.example
 src/config/*.txt
+client_secret*.json
+src/config/client_secret*.json
 
 # Local runtime file uploads & processed outputs
 storage/

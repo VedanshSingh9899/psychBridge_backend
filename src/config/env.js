@@ -114,15 +114,15 @@ export default {
   S3_KMS_KEY_ID: process.env.S3_KMS_KEY_ID || '',
   POLICY_VERSION: process.env.POLICY_VERSION || '2026-01',
 
-  // ---- Google OAuth (space reserved) ----
-  // Set CLIENT_ID/CLIENT_SECRET + REDIRECT_URI to enable GET /auth/google.
-  // While empty, the endpoints answer with GOOGLE_NOT_CONFIGURED (501).
-  GOOGLE_CLIENT_ID: process.env.GOOGLE_CLIENT_ID || '',
-  GOOGLE_CLIENT_SECRET: process.env.GOOGLE_CLIENT_SECRET || '',
-  GOOGLE_REDIRECT_URI: process.env.GOOGLE_REDIRECT_URI || 'http://localhost:3000/auth/google/callback',
-  GOOGLE_AUTH_SCOPES: process.env.GOOGLE_AUTH_SCOPES || 'openid email profile',
+  // ---- Google OAuth (Regular Users / Seekers ONLY — never admins or professionals) ----
+  // Set GOOGLE_CLIENT_ID & GOOGLE_CLIENT_SECRET to enable one-click Google sign-in
+  // at GET /api/v1/seekers/auth/google (and legacy alias GET /auth/google).
+  GOOGLE_CLIENT_ID: (process.env.GOOGLE_CLIENT_ID || '').trim(),
+  GOOGLE_CLIENT_SECRET: (process.env.GOOGLE_CLIENT_SECRET || '').trim(),
+  GOOGLE_REDIRECT_URI: (process.env.GOOGLE_REDIRECT_URI || '').trim(),
+  GOOGLE_AUTH_SCOPES: (process.env.GOOGLE_AUTH_SCOPES || 'openid email profile').trim(),
+  GOOGLE_AUTH_PROMPT: (process.env.GOOGLE_AUTH_PROMPT || 'select_account').trim(),
   GOOGLE_STATE_TTL_SEC: Number(process.env.GOOGLE_STATE_TTL_SEC) || 600,
-  // Roles the OAuth callback may assign via state hint (KISS: first matching role wins).
   GOOGLE_DEFAULT_INSTITUTE_ID: process.env.GOOGLE_DEFAULT_INSTITUTE_ID || '',
 
   // Worker socket

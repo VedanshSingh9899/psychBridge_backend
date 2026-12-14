@@ -6,6 +6,7 @@ import env from '../../config/env.js';
 import { getPool } from '../../core/pgManager.js';
 import redisClient from '../../db/redis.js';
 import { createScopedRateLimiter, securityHeadersMiddleware } from '../professionals/middleware.js';
+import { tryExtractSeekerAccountId } from '../seekers/tokens.js';
 import { createTalkNowService } from './service.js';
 
 function asyncHandler(fn) {
@@ -29,7 +30,8 @@ export function createTalkNowRouter(deps = {}) {
     '/talk-now/join',
     joinLimiter,
     asyncHandler(async (req, res) => {
-      const data = await service.join(req.body || {});
+      const seekerAccountId = await tryExtractSeekerAccountId(req, { kv, config });
+      const data = await service.join(req.body || {}, { seekerAccountId });
       return res.json(data);
     }),
   );

@@ -1,9 +1,8 @@
 import * as authService from '../services/auth/auth.services.js';
-import * as googleService from '../services/auth/google.auth.services.js';
 import logger from '../utils/logger.js'
 import * as otpService from '../services/auth/otp.services.js'
 import {sendSuccess, sendError} from '../utils/response.js'
-import { errorToJSON } from 'bullmq';
+import { createSeekerOAuthHandlers } from '../modules/seekers/routes.js';
 
 export async function signup(req, res) {
   logger.info("process of signup started")
@@ -99,29 +98,28 @@ export async function resetPassword(req, res) {
 }
 
 // ---------------------------------------------------------------------------
-// Google OAuth — space reserved (see src/services/auth/google.auth.services.js)
+// Google OAuth — Regular Users (Seekers) ONLY
+// Delegates to the hardened seeker OAuth handlers (PKCE + double-bound state +
+// strict non-seeker rejection for admins, practitioners, and listeners).
 // ---------------------------------------------------------------------------
 
-export async function googleAuth(req, res) {
-  try {
-    if (!googleService.isGoogleConfigured()) {
-      return sendSuccess(res, 200, 'Google OAuth is reserved but not configured', {
-        authUrl: null,
-        nextStep: 'Set GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET / GOOGLE_REDIRECT_URI in backend/src/config/.env to enable',
-      });
-    }
-    const result = await googleService.buildGoogleAuthUrl();
-    return sendSuccess(res, 200, 'Google OAuth consent URL', { authUrl: result });
-  } catch (err) {
-    return sendError(res, err);
+let seekerOAuthHandlers = null;
+
+function getSeekerOAuthHandlers() {
+  if (!seekerOAuthHandlers) {
+    seekerOAuthHandlers = createSeekerOAuthHandlers();
   }
+  return seekerOAuthHandlers;
 }
 
-export async function googleCallback(req, res) {
-  try {
-    const result = await googleService.exchangeGoogleCode(req.query?.code);
-    return sendSuccess(res, 200, 'Google sign-in successful', result);
-  } catch (err) {
-    return sendError(res, err);
-  }
+export function googleStatus(_req, res) {
+  return res.json({ success: true, data: getSeekerOAuthHandlers().service.getGoogleStatus() });
+}
+
+export function googleAuth(req, res, next) {
+  return getSeekerOAuthHandlers().startHandler(req, res, next);
+}
+
+export function googleCallback(req, res, next) {
+  return getSeekerOAuthHandlers().callbackHandler(req, res, next);
 }
