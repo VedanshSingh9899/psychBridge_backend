@@ -957,6 +957,12 @@ export function createFakePgPool() {
       return { rowCount: 1, rows: [] };
     }
 
+    if (sql === 'UPDATE practitioner_profiles SET availability_mode = $2 WHERE account_id = $1') {
+      const p = db.profiles.find((x) => x.account_id === params[0]);
+      if (p) p.availability_mode = params[1];
+      return { rowCount: p ? 1 : 0, rows: [] };
+    }
+
     if (sql.startsWith("UPDATE practitioner_profiles SET is_publicly_listed = FALSE, availability_mode = 'offline'")) {
       const p = db.profiles.find((x) => x.account_id === params[0]);
       if (p) {

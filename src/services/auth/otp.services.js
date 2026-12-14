@@ -82,10 +82,23 @@ export async function sendOTP(body) {
     await client.query('COMMIT');
     logger.info("Transaction committed for sending OTP");
     const otp = generateOTP();
-    logger.info("OTP generated: " + otp);
+    logger.info("OTP generated");
     await storeOtpInRedis(redisClient,email, password, phone, institute_id, role, otpType, profile, otp);
     logger.info("OTP stored in Redis");
-    // await sendOtpToEmail(email, otp);
+
+    const displayName =
+      profile?.full_name || profile?.name || profile?.username || String(email).split('@')[0];
+    try {
+      await sendOtpToEmail(email, otp, displayName);
+    } catch (mailErr) {
+      try {
+        await redisClient.del(`email:${email}`);
+        if (phone != null && String(phone)) {
+          await redisClient.del(String(phone));
+        }
+      } catch {}
+      throw mailErr;
+    }
     logger.info("OTP sent to email");
 
     return {

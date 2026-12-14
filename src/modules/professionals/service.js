@@ -756,8 +756,9 @@ export function createProfessionalsService({
       `SELECT a.id, a.email, a.phone_e164, a.status, a.phone_verified_at, a.email_verified_at,
               p.application_code, p.provisional_code, p.full_legal_name, p.public_alias, p.dob,
               p.gender, p.base_state, p.base_city, p.geo_lat, p.geo_lng, p.linkedin_url,
-              p.is_student_intern, p.category, p.languages, p.focus_areas, p.consultation_mode,
-              p.session_fee_inr, p.verification_stage
+              p.is_student_intern, p.category, p.custom_category, p.languages, p.focus_areas,
+              p.therapeutic_approaches, p.consultation_mode, p.session_fee_inr,
+              p.opt_in_talk_now, p.short_bio, p.payout_upi_encrypted, p.verification_stage
        FROM accounts a
        JOIN practitioner_profiles p ON p.account_id = a.id
        WHERE a.id = $1`,
@@ -766,22 +767,55 @@ export function createProfessionalsService({
     if (res.rowCount === 0) throw httpError(404, 'DRAFT_NOT_FOUND', 'Registration draft not found.');
     const r = res.rows[0];
 
-    const docsRes = await pool.query(
-      `SELECT id, doc_kind, storage_provider, storage_bucket, storage_object_key,
-              original_filename, mime_type, size_bytes, sha256_checksum,
-              processing_status, processing_error, review_status, rejection_note,
-              uploaded_at, processed_at
-       FROM practitioner_documents
-       WHERE practitioner_id = $1 AND deleted_at IS NULL
-       ORDER BY uploaded_at DESC`,
-      [accountId],
-    );
+    const [docsRes, credRes, addrRes, revRes] = await Promise.all([
+      pool.query(
+        `SELECT id, doc_kind, storage_provider, storage_bucket, storage_object_key,
+                original_filename, mime_type, size_bytes, sha256_checksum,
+                processing_status, processing_error, review_status, rejection_note,
+                uploaded_at, processed_at
+         FROM practitioner_documents
+         WHERE practitioner_id = $1 AND deleted_at IS NULL
+         ORDER BY uploaded_at DESC`,
+        [accountId],
+      ),
+      pool.query('SELECT * FROM practitioner_credentials WHERE practitioner_id = $1', [accountId]),
+      pool.query('SELECT * FROM practitioner_addresses WHERE practitioner_id = $1', [accountId]),
+      pool.query(
+        `SELECT id, decision, applicant_feedback, created_at
+         FROM verification_reviews
+         WHERE practitioner_id = $1
+         ORDER BY created_at DESC
+         LIMIT 20`,
+        [accountId],
+      ),
+    ]);
+
+    const cred = credRes.rows[0] || null;
+    const addresses = {};
+    for (const a of addrRes.rows) {
+      addresses[a.address_kind] = {
+        practiceSetting: a.practice_setting,
+        clinicName: a.clinic_name || '',
+        line1: a.line1_encrypted ? unsealField(a.line1_encrypted, config) || '' : '',
+        line2: a.line2_encrypted ? unsealField(a.line2_encrypted, config) || '' : '',
+        city: a.city || '',
+        state: a.state || '',
+        pincode: a.pincode || '',
+        isPublic: Boolean(a.is_public),
+      };
+    }
+
+    const plainPhone10 = r.phone_e164 ? String(r.phone_e164).replace(/^\+91/, '') : '';
+    const plainUpi = r.payout_upi_encrypted ? unsealField(r.payout_upi_encrypted, config) : '';
+    const latestFeedback = revRes.rows.find((rv) => rv.applicant_feedback)?.applicant_feedback || null;
 
     return {
       draftId: r.id,
+      accountStatus: r.status,
       verificationStage: r.verification_stage,
       applicationId: r.application_code,
       provisionalWorkspaceId: r.provisional_code,
+      latestFeedback,
       personal: {
         fullName: r.full_legal_name,
         publicAlias: r.public_alias,
@@ -792,9 +826,50 @@ export function createProfessionalsService({
         geoLat: r.geo_lat,
         geoLng: r.geo_lng,
         linkedinOrProfileUrl: r.linkedin_url,
+        email: r.email || '',
+        phone: plainPhone10,
         maskedEmail: maskEmail(r.email),
         maskedPhone: maskPhone(r.phone_e164),
       },
+      practice: r.category
+        ? {
+            isStudent: Boolean(r.is_student_intern),
+            category: r.category || '',
+            otherCategory: r.custom_category || '',
+            qualification: cred?.highest_qualification || '',
+            otherQualification: cred?.custom_qualification || '',
+            university: cred?.university_name || '',
+            qualifyingYear: cred?.qualifying_year ? String(cred.qualifying_year) : '',
+            degreeMode: cred?.degree_mode || 'regular',
+            experienceYears: cred?.experience_years ?? 0,
+            licenseNo: cred?.license_number || '',
+            stateMedicalCouncil: cred?.state_medical_council || '',
+            licenseYear: cred?.license_registered_year ? String(cred.license_registered_year) : '',
+            licenseValidUntil: cred?.license_valid_until_year ? String(cred.license_valid_until_year) : '',
+            supervisorName: cred?.supervisor_name || '',
+            supervisorCredential: cred?.supervisor_credential || '',
+            languages: Array.isArray(r.languages) ? r.languages : [],
+            focusAreas: Array.isArray(r.focus_areas) ? r.focus_areas : [],
+            therapeuticApproaches: Array.isArray(r.therapeutic_approaches) ? r.therapeutic_approaches : [],
+            modality: r.consultation_mode || 'online_chat_audio',
+            sessionFeeInr: r.session_fee_inr ?? 0,
+            optInTalkNowFreeQueue: r.opt_in_talk_now ?? true,
+            associationMembership: cred?.association_membership || '',
+            hasIndemnityInsurance: Boolean(cred?.has_indemnity_insurance),
+            indemnityPolicyNo: cred?.indemnity_policy_no || '',
+            shortBio: r.short_bio || '',
+          }
+        : null,
+      addresses: Object.keys(addresses).length > 0
+        ? {
+            practiceSetting: addresses.residential_kyc?.practiceSetting || 'online_home',
+            sameAsResidential: !addresses.practice_clinic,
+            clinicName: addresses.practice_clinic?.clinicName || addresses.residential_kyc?.clinicName || '',
+            residentialAddress: addresses.residential_kyc || null,
+            practiceAddress: addresses.practice_clinic || null,
+            payoutUpiOrBankNote: plainUpi || '',
+          }
+        : null,
       verification: {
         phoneVerified: Boolean(r.phone_verified_at),
         emailVerified: Boolean(r.email_verified_at),
@@ -1518,6 +1593,52 @@ export function createProfessionalsService({
     };
   }
 
+  async function updateAvailability(accountId, body = {}, meta = {}) {
+    const allowed = new Set(['offline', 'available', 'scheduled_only', 'paused', 'full']);
+    const mode = String(body?.availabilityMode || '').trim().toLowerCase();
+    if (!allowed.has(mode)) {
+      throw httpError(
+        400,
+        'VALIDATION_ERROR',
+        'availabilityMode must be one of: offline, scheduled_only, available, paused, full.',
+      );
+    }
+
+    const res = await pool.query(
+      `SELECT a.status, p.verification_stage
+       FROM accounts a
+       JOIN practitioner_profiles p ON p.account_id = a.id
+       WHERE a.id = $1`,
+      [accountId],
+    );
+    if (res.rowCount === 0) throw httpError(404, 'PRACTITIONER_NOT_FOUND', 'Practitioner profile not found.');
+    const row = res.rows[0];
+    const isVerified = row.verification_stage === 'verified' && row.status === 'active';
+
+    if (mode === 'available' && !isVerified) {
+      throw httpError(
+        403,
+        'VERIFICATION_REQUIRED',
+        'Live walk-in availability unlocks only after your clinical credentials are verified.',
+      );
+    }
+
+    await pool.query(
+      'UPDATE practitioner_profiles SET availability_mode = $2 WHERE account_id = $1',
+      [accountId, mode],
+    );
+    await writeAudit(pool, {
+      actorId: accountId,
+      actorRole: 'practitioner',
+      action: 'PRACTITIONER_AVAILABILITY_UPDATED',
+      targetType: 'practitioner_profile',
+      targetId: accountId,
+      metadata: { availabilityMode: mode },
+      meta,
+    });
+    return { availabilityMode: mode };
+  }
+
   async function getApplicationStatus(accountId) {
     const me = await getMe(accountId);
     const statutoryGroup = me.credentials?.statutoryGroup || null;
@@ -1830,6 +1951,7 @@ export function createProfessionalsService({
     downloadDocument,
     submitApplication,
     getMe,
+    updateAvailability,
     getApplicationStatus,
     withdrawApplication,
     sendLoginOtp,

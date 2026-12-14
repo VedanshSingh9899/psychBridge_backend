@@ -74,11 +74,12 @@ Primary file: `src/config/.env` (loaded by `src/config/env.js` via `path.join(im
 | `JWT_SECRET` | `replace_with_strong_secret` | HS256 |
 | `JWT_EXPIRES_IN` | `1h` | |
 | `JWT_REFRESH_EXPIRES_IN` | `7d` | |
-| `SMTP_HOST` | `smtp.gmail.com` | |
-| `SMTP_AUTH` | `TRUE` | |
-| `SMTP_USER` | `you@gmail.com` | |
-| `SMTP_PASS` | `app password` | |
-| `SMTP_PORT` | `465` | |
+| `EMAIL_PROVIDER` | `gmail_api` | HTTPS Gmail REST API (works on Render free tier) |
+| `GMAIL_CLIENT_ID` | `<google-client-id>` | Google Cloud OAuth 2.0 Web Client ID |
+| `GMAIL_CLIENT_SECRET` | `<google-client-secret>` | Google Cloud OAuth 2.0 Client Secret |
+| `GMAIL_REFRESH_TOKEN` | `<refresh-token>` | Run `npm run gmail:token` to generate |
+| `GMAIL_USER` | `psycbridge@gmail.com` | Sender Gmail address |
+| `EMAIL_FROM` | `"psycBridge" <psycbridge@gmail.com>` | Sender display name + address |
 | `OTP_EXPIRATION` | `300` | seconds |
 | `WORKER_SOCKET_HOST` | `127.0.0.1` | App → worker socket host |
 | `WORKER_SOCKET_PORT` | `4500` | Worker server listen port |

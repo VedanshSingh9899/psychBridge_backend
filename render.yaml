@@ -80,19 +80,19 @@ services:
       - key: COOKIE_SECURE
         value: "true"
 
-      # SMTP Email OTP Delivery (Required in production for live email OTPs)
-      - key: SMTP_HOST
-        value: smtp.gmail.com
-      - key: SMTP_PORT
-        value: "465"
-      - key: SMTP_AUTH
-        value: "true"
-      - key: SMTP_USER
+      # Gmail HTTPS REST API Email Delivery (TCP 443 — Render free tier blocks outbound SMTP 25/465/587)
+      - key: EMAIL_PROVIDER
+        value: gmail_api
+      - key: GMAIL_CLIENT_ID
         sync: false
-      - key: SMTP_PASS
+      - key: GMAIL_CLIENT_SECRET
         sync: false
+      - key: GMAIL_REFRESH_TOKEN
+        sync: false
+      - key: GMAIL_USER
+        value: psycbridge@gmail.com
       - key: EMAIL_FROM
-        value: '"psycBridge" <no-reply@psycbridge.in>'
+        value: '"psycBridge" <psycbridge@gmail.com>'
 
       # SMS OTP Delivery: none | msg91 | twilio
       - key: SMS_PROVIDER

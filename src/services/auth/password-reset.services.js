@@ -63,7 +63,15 @@ async function requestPasswordReset(body) {
     throw authError(500, 'OTP_STORAGE_ERROR', 'Error occurred while storing OTP');
   }
 
-  await sendOtpToEmail(email, otp, user.email);
+  const displayName = String(user.email || email).split('@')[0];
+  try {
+    await sendOtpToEmail(email, otp, displayName);
+  } catch (mailErr) {
+    try {
+      await redisClient.del(resetKey(email));
+    } catch {}
+    throw mailErr;
+  }
 
   return {
     email,

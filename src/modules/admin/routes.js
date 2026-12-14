@@ -219,7 +219,7 @@ export function createAdminRouter(deps = {}) {
         res.cookie(ADMIN_COOKIES.CSRF, csrfToken, {
           httpOnly: false,
           secure: base.secure,
-          sameSite: 'strict',
+          sameSite: base.sameSite,
           path: '/',
           maxAge: 7 * 24 * 60 * 60 * 1000,
         });

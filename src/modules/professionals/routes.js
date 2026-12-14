@@ -22,6 +22,7 @@ import { createProfessionalsService } from './service.js';
 import {
   clearAuthCookies,
   COOKIES,
+  ensureCsrfCookie,
   parseCookies,
   setOnboardingCookies,
   setSessionCookies,
@@ -104,7 +105,8 @@ export function createProfessionalsRouter(deps = {}) {
     requireOnboardingOrSession,
     asyncHandler(async (req, res) => {
       const data = await service.getDraft(req.actor.accountId);
-      return res.json({ success: true, data });
+      const csrfToken = ensureCsrfCookie(req, res, config);
+      return res.json({ success: true, data: { ...data, ...(csrfToken ? { csrfToken } : {}) } });
     }),
   );
 
@@ -141,10 +143,12 @@ export function createProfessionalsRouter(deps = {}) {
         const data = await service.verifyEmailByLinkToken(req.query.token, requestMeta(req));
         if (wantsHtml) {
           const safeEmail = String(data.maskedEmail || '').replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+          const registerUrl = `${(config.APP_PUBLIC_URL || 'http://localhost:3001').replace(/\/+$/, '')}/professional/register`;
+          const safeUrl = registerUrl.replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
           res.setHeader('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'");
           res.setHeader('Content-Type', 'text/html; charset=utf-8');
           return res.status(200).send(
-            `<!doctype html><html><head><meta charset="utf-8"><title>Email Verified — psycBridge</title></head><body style="font-family:Inter,Arial,sans-serif;background:#F6F8FA;color:#0A2540;padding:48px 16px;"><div style="max-width:440px;margin:0 auto;background:#fff;border:1px solid #E2E8F0;border-radius:12px;padding:28px;"><p style="color:#0F5257;font-weight:700;font-size:13px;margin:0 0 8px;">psycBridge Practitioner Portal</p><h1 style="font-size:20px;margin:0 0 10px;">Email address verified</h1><p style="font-size:14px;color:#475569;line-height:1.5;margin:0;">Your email (${safeEmail}) has been confirmed. You may return to your registration tab to complete submission.</p></div></body></html>`,
+            `<!doctype html><html><head><meta charset="utf-8"><title>Email Verified — psycBridge</title></head><body style="font-family:Inter,Arial,sans-serif;background:#F6F8FA;color:#0A2540;padding:48px 16px;"><div style="max-width:440px;margin:0 auto;background:#fff;border:1px solid #E2E8F0;border-radius:12px;padding:28px;"><p style="color:#0F5257;font-weight:700;font-size:13px;margin:0 0 8px;">psycBridge Practitioner Portal</p><h1 style="font-size:20px;margin:0 0 10px;">Email address verified</h1><p style="font-size:14px;color:#475569;line-height:1.5;margin:0 0 18px;">Your email (${safeEmail}) has been confirmed. You may return to your registration tab or continue directly below.</p><a href="${safeUrl}" style="display:inline-block;background:#0F5257;color:#ffffff;text-decoration:none;font-size:13px;font-weight:600;padding:10px 18px;border-radius:8px;">Return to Registration →</a></div></body></html>`,
           );
         }
         return res.json({ success: true, data });
@@ -318,12 +322,24 @@ export function createProfessionalsRouter(deps = {}) {
     }),
   );
 
-  // ---- Authenticated Profile, Application Status & DPDP Withdrawal ----
+  // ---- Authenticated Profile, Availability, Application Status & DPDP Withdrawal ----
   router.get(
     '/me',
     requireSession,
     asyncHandler(async (req, res) => {
       const data = await service.getMe(req.actor.accountId);
+      const csrfToken = ensureCsrfCookie(req, res, config);
+      return res.json({ success: true, data: { ...data, ...(csrfToken ? { csrfToken } : {}) } });
+    }),
+  );
+
+  router.patch(
+    '/me/availability',
+    writeLimiter,
+    requireSession,
+    csrfGuard,
+    asyncHandler(async (req, res) => {
+      const data = await service.updateAvailability(req.actor.accountId, req.body, requestMeta(req));
       return res.json({ success: true, data });
     }),
   );

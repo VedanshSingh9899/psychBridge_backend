@@ -11,6 +11,8 @@
     "worker": "node src/worker/worker.js",
     "db:init": "node src/scripts/initDb.js",
     "create-admin": "node src/scripts/createAdmin.js",
+    "gmail:token": "node src/scripts/getGmailRefreshToken.js",
+    "email:test": "node src/services/email/testmail.js",
     "test": "node --test \"tests/**/*.test.js\""
   },
   "dependencies": {

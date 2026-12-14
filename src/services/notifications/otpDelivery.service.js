@@ -1,13 +1,14 @@
 // backend/src/services/notifications/otpDelivery.service.js
-// Pluggable Mobile SMS & Email OTP delivery.
-// - When SMTP / SMS credentials are configured -> sends via live provider.
+// Pluggable Mobile SMS & Email OTP + Notification delivery.
+// - Email uses Gmail HTTPS REST API (port 443 — works on Render free tier where SMTP ports are blocked),
+//   with optional SMTP fallback only when EMAIL_PROVIDER=smtp.
 // - When credentials are NOT provided:
 //     * In development/test -> safely falls back to `dev_console` mode (never crashes).
 //       Optionally returns `devOtp` in payload ONLY when OTP_DEV_ECHO=true & non-production.
 //     * In production -> fails closed with 503 OTP_PROVIDER_NOT_CONFIGURED.
 
-import nodemailer from 'nodemailer';
 import env from '../../config/env.js';
+import { createEmailClient } from '../email/transporter.js';
 import { maskEmail, maskPhone } from '../../utils/crypto.js';
 import logger from '../../utils/logger.js';
 
@@ -20,15 +21,10 @@ const DOC_KIND_LABELS = {
   supporting_doc: 'Supporting Credential / Supervisor Letter',
 };
 
-function isSmtpConfigured(config) {
-  const host = String(config.SMTP_HOST || '').trim();
-  const user = String(config.SMTP_USER || '').trim();
-  const pass = String(config.SMTP_PASS || '').trim();
-  if (!host || host.includes('example.com') || host.includes('#')) return false;
-  if (String(config.SMTP_AUTH).toLowerCase() === 'true' && (!user || !pass || user === 'username' || pass === 'password')) {
-    return false;
-  }
-  return true;
+function resolveFromAddress(config) {
+  if (config.EMAIL_FROM) return config.EMAIL_FROM;
+  const sender = String(config.GMAIL_USER || config.SMTP_USER || 'psycbridge@gmail.com').trim();
+  return sender.includes('@') ? `"psycBridge" <${sender}>` : '"psycBridge" <psycbridge@gmail.com>';
 }
 
 function escapeHtml(str) {
@@ -73,23 +69,8 @@ function buildEmailHtml({ recipientName, otp, purpose, ttlMinutes, verificationU
   `;
 }
 
-export function createOtpDeliveryService(config = env) {
-  let cachedTransporter = null;
-
-  function getTransporter() {
-    if (!cachedTransporter) {
-      cachedTransporter = nodemailer.createTransport({
-        host: config.SMTP_HOST,
-        port: Number(config.SMTP_PORT) || 465,
-        secure: Number(config.SMTP_PORT) === 465,
-        auth:
-          String(config.SMTP_AUTH).toLowerCase() === 'true'
-            ? { user: config.SMTP_USER, pass: config.SMTP_PASS }
-            : undefined,
-      });
-    }
-    return cachedTransporter;
-  }
+export function createOtpDeliveryService(config = env, deps = {}) {
+  const emailClient = deps.emailClient || createEmailClient(config, { fetchImpl: deps.fetchImpl });
 
   function handleUnconfigured(channel, target, otp, purpose, reason, extra = {}) {
     const isProd = (config.NODE_ENV || process.env.NODE_ENV) === 'production';
@@ -110,20 +91,22 @@ export function createOtpDeliveryService(config = env) {
       mode: 'dev_console',
       provider: 'dev_console',
       maskedTarget: masked,
-      note: `${channel === 'phone' ? 'SMS' : 'SMTP email'} provider not configured; running in local dev console mode.`,
+      note: `${channel === 'phone' ? 'SMS' : 'Email'} provider not configured; running in local dev console mode.`,
       ...(echoEnabled ? { devOtp: otp } : {}),
       ...(echoEnabled && extra.verificationUrl ? { devVerificationUrl: extra.verificationUrl } : {}),
     };
   }
 
   async function sendEmailOtp({ email, otp, purpose, recipientName, ttlSec = 600, verificationUrl = null }) {
-    if (!isSmtpConfigured(config)) {
-      return handleUnconfigured('email', email, otp, purpose, 'SMTP env vars missing', { verificationUrl });
+    if (!emailClient.isConfigured()) {
+      return handleUnconfigured('email', email, otp, purpose, `${emailClient.provider} credentials missing`, {
+        verificationUrl,
+      });
     }
     const ttlMinutes = Math.max(1, Math.round(ttlSec / 60));
     const textLink = verificationUrl ? `\nOr click to verify your email directly: ${verificationUrl}\n` : '';
-    await getTransporter().sendMail({
-      from: config.EMAIL_FROM || `"psycBridge" <${config.SMTP_USER}>`,
+    const info = await emailClient.sendMail({
+      from: resolveFromAddress(config),
       to: email,
       subject: purpose === 'login' ? 'psycBridge Sign-In OTP' : 'Verify your psycBridge email address',
       text: `Your psycBridge verification code is ${otp}.${textLink}\nIt expires in ${ttlMinutes} minutes. Do not share this code.`,
@@ -132,7 +115,7 @@ export function createOtpDeliveryService(config = env) {
     return {
       delivered: true,
       mode: 'live',
-      provider: 'smtp',
+      provider: info?.provider || emailClient.provider,
       maskedTarget: maskEmail(email),
     };
   }
@@ -140,10 +123,11 @@ export function createOtpDeliveryService(config = env) {
   async function sendSmsOtp({ phoneE164, otp, purpose, ttlSec = 600 }) {
     const provider = (config.SMS_PROVIDER || 'none').toLowerCase();
     const masked = maskPhone(phoneE164);
+    const fetchFn = deps.fetchImpl || globalThis.fetch;
 
     if (provider === 'msg91' && config.MSG91_AUTH_KEY && config.MSG91_TEMPLATE_ID) {
       const mobileDigits = phoneE164.replace(/^\+/, '');
-      const res = await fetch('https://control.msg91.com/api/v5/otp', {
+      const res = await fetchFn('https://control.msg91.com/api/v5/otp', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -175,7 +159,7 @@ export function createOtpDeliveryService(config = env) {
         Body: `Your psycBridge verification code is ${otp}. Valid for ${ttlMinutes} min. Do not share it.`,
       });
       const auth = Buffer.from(`${config.TWILIO_ACCOUNT_SID}:${config.TWILIO_AUTH_TOKEN}`).toString('base64');
-      const res = await fetch(url, {
+      const res = await fetchFn(url, {
         method: 'POST',
         headers: {
           Authorization: `Basic ${auth}`,
@@ -197,20 +181,20 @@ export function createOtpDeliveryService(config = env) {
   }
 
   async function sendApplicationSubmittedEmail({ email, fullLegalName, applicationCode, provisionalCode }) {
-    if (!email || !isSmtpConfigured(config)) {
+    if (!email || !emailClient.isConfigured()) {
       return { delivered: false, mode: 'skipped' };
     }
-    await getTransporter().sendMail({
-      from: config.EMAIL_FROM || `"psycBridge" <${config.SMTP_USER}>`,
+    const info = await emailClient.sendMail({
+      from: resolveFromAddress(config),
       to: email,
       subject: `psycBridge Application Received (${applicationCode})`,
       text: `Hi ${fullLegalName},\n\nYour practitioner application (${applicationCode}) has been received.\nTemporary Login / Provisional Workspace ID: ${provisionalCode}\n\nYou can sign in using your Temporary Login ID, mobile number, or email while our Clinical Quality Board reviews your credentials (24-48 business hours).`,
     });
-    return { delivered: true, mode: 'live' };
+    return { delivered: true, mode: 'live', provider: info?.provider || emailClient.provider };
   }
 
   async function sendDecisionEmail({ email, fullLegalName, applicationCode, decision, feedback = null }) {
-    if (!email || !isSmtpConfigured(config)) {
+    if (!email || !emailClient.isConfigured()) {
       return { delivered: false, mode: 'skipped' };
     }
     const subjectMap = {
@@ -234,8 +218,8 @@ export function createOtpDeliveryService(config = env) {
     const subject = subjectMap[decision] || `psycBridge Application Update (${applicationCode || ''})`;
     const headline = headlineMap[decision] || 'Update on your application';
 
-    await getTransporter().sendMail({
-      from: config.EMAIL_FROM || `"psycBridge" <${config.SMTP_USER}>`,
+    const info = await emailClient.sendMail({
+      from: resolveFromAddress(config),
       to: email,
       subject,
       text: `Hi ${fullLegalName || 'Practitioner'},\n\n${headline}.${feedback ? `\n\nReviewer notes: ${feedback}` : ''}\n\n— psycBridge Clinical Quality Board`,
@@ -249,7 +233,7 @@ export function createOtpDeliveryService(config = env) {
         </div>
       `,
     });
-    return { delivered: true, mode: 'live' };
+    return { delivered: true, mode: 'live', provider: info?.provider || emailClient.provider };
   }
 
   async function sendDocumentReviewEmail({
@@ -261,7 +245,7 @@ export function createOtpDeliveryService(config = env) {
     status,
     rejectionNote = null,
   }) {
-    if (!email || !isSmtpConfigured(config)) {
+    if (!email || !emailClient.isConfigured()) {
       return { delivered: false, mode: 'skipped' };
     }
     const docLabel = DOC_KIND_LABELS[docKind] || docKind;
@@ -278,8 +262,8 @@ export function createOtpDeliveryService(config = env) {
     const safeFile = escapeHtml(originalFilename || docLabel);
     const safeNote = rejectionNote ? escapeHtml(rejectionNote) : '';
 
-    await getTransporter().sendMail({
-      from: config.EMAIL_FROM || `"psycBridge" <${config.SMTP_USER}>`,
+    const info = await emailClient.sendMail({
+      from: resolveFromAddress(config),
       to: email,
       subject,
       text: `Hi ${fullLegalName || 'Practitioner'},\n\n${headline}\nDocument: ${docLabel} (${originalFilename || ''})${
@@ -306,17 +290,17 @@ export function createOtpDeliveryService(config = env) {
         </div>
       `,
     });
-    return { delivered: true, mode: 'live' };
+    return { delivered: true, mode: 'live', provider: info?.provider || emailClient.provider };
   }
 
   async function sendCustomAdminEmail({ email, fullLegalName, applicationCode, subject, message }) {
-    if (!email || !isSmtpConfigured(config)) {
+    if (!email || !emailClient.isConfigured()) {
       return { delivered: false, mode: 'skipped' };
     }
     const safeName = escapeHtml(fullLegalName || 'Practitioner');
     const safeMsg = escapeHtml(message).replace(/\r?\n/g, '<br />');
-    await getTransporter().sendMail({
-      from: config.EMAIL_FROM || `"psycBridge" <${config.SMTP_USER}>`,
+    const info = await emailClient.sendMail({
+      from: resolveFromAddress(config),
       to: email,
       subject: `[psycBridge] ${subject}`,
       text: `Hi ${fullLegalName || 'Practitioner'},\n\n${message}\n\nApplication ID: ${applicationCode || 'N/A'}\n— psycBridge Clinical Quality Board`,
@@ -332,7 +316,7 @@ export function createOtpDeliveryService(config = env) {
         </div>
       `,
     });
-    return { delivered: true, mode: 'live' };
+    return { delivered: true, mode: 'live', provider: info?.provider || emailClient.provider };
   }
 
   return {

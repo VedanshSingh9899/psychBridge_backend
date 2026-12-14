@@ -59,6 +59,14 @@ export default {
 
   REDIS_URL: process.env.REDIS_URL || 'redis://localhost:6379',
 
+  // Email delivery transport: 'gmail_api' (HTTPS port 443, works on Render free tier) | 'smtp'
+  EMAIL_PROVIDER: (process.env.EMAIL_PROVIDER || 'gmail_api').trim().toLowerCase(),
+  GMAIL_CLIENT_ID: (process.env.GMAIL_CLIENT_ID || process.env.GOOGLE_CLIENT_ID || '').trim(),
+  GMAIL_CLIENT_SECRET: (process.env.GMAIL_CLIENT_SECRET || process.env.GOOGLE_CLIENT_SECRET || '').trim(),
+  GMAIL_REFRESH_TOKEN: (process.env.GMAIL_REFRESH_TOKEN || '').trim(),
+  GMAIL_USER: (process.env.GMAIL_USER || 'psycbridge@gmail.com').trim(),
+
+  // Legacy SMTP fallback (only used if EMAIL_PROVIDER=smtp)
   SMTP_HOST: process.env.SMTP_HOST,
   SMTP_AUTH: process.env.SMTP_AUTH || 'false',
   SMTP_USER: process.env.SMTP_USER,
@@ -75,7 +83,7 @@ export default {
   PII_ENCRYPTION_KEY: process.env.PII_ENCRYPTION_KEY || '',
   COOKIE_SAMESITE: cookieSameSite,
   COOKIE_SECURE: cookieSameSite === 'none' || process.env.COOKIE_SECURE === 'true' || nodeEnv === 'production',
-  CORS_ALLOWED_ORIGINS: (process.env.CORS_ALLOWED_ORIGINS || 'http://localhost:3001,http://localhost:5173')
+  CORS_ALLOWED_ORIGINS: (process.env.CORS_ALLOWED_ORIGINS || 'http://localhost:3001,http://localhost:3000,http://localhost:5173')
     .split(',')
     .map((s) => s.trim().replace(/\/+$/, ''))
     .filter(Boolean),
@@ -87,7 +95,7 @@ export default {
   OTP_RESEND_COOLDOWN_SEC: Number(process.env.OTP_RESEND_COOLDOWN_SEC) || 30,
   // Echo dev OTP in response ONLY in non-production when explicitly enabled
   OTP_DEV_ECHO: process.env.NODE_ENV !== 'production' && process.env.OTP_DEV_ECHO === 'true',
-  EMAIL_FROM: process.env.EMAIL_FROM || '"psycBridge" <no-reply@psycbridge.in>',
+  EMAIL_FROM: process.env.EMAIL_FROM || '"psycBridge" <psycbridge@gmail.com>',
   SMS_PROVIDER: (process.env.SMS_PROVIDER || 'none').toLowerCase(), // none | msg91 | twilio
   MSG91_AUTH_KEY: process.env.MSG91_AUTH_KEY || '',
   MSG91_TEMPLATE_ID: process.env.MSG91_TEMPLATE_ID || '',

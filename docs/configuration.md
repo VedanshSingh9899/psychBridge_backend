@@ -27,11 +27,12 @@ Copy: `cp src/config/.env.example src/config/.env` then edit.
 | `JWT_SECRET` | `your_jwt_secret_key` | **Change in prod** |
 | `JWT_EXPIRES_IN` | `1h` | Access token |
 | `JWT_REFRESH_EXPIRES_IN` | `7d` | Refresh token |
-| `SMTP_HOST` | `` | |
-| `SMTP_AUTH` | `false` | |
-| `SMTP_USER` | `` | |
-| `SMTP_PASS` | `` | |
-| `SMTP_PORT` | `465` | |
+| `EMAIL_PROVIDER` | `gmail_api` | `gmail_api` (HTTPS port 443) or `smtp` |
+| `GMAIL_CLIENT_ID` | `` | Google OAuth2 Client ID |
+| `GMAIL_CLIENT_SECRET` | `` | Google OAuth2 Client Secret |
+| `GMAIL_REFRESH_TOKEN` | `` | OAuth2 Refresh Token (`gmail.send` scope) |
+| `GMAIL_USER` | `psycbridge@gmail.com` | Sender Gmail account |
+| `EMAIL_FROM` | `"psycBridge" <psycbridge@gmail.com>` | `From` header |
 | `OTP_EXPIRATION` | `300` | seconds |
 | **Worker Socket** | | |
 | `WORKER_SOCKET_HOST` | `127.0.0.1` | App client target |

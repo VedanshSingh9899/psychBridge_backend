@@ -128,6 +128,22 @@ export function setSessionCookies(res, { accessToken, refreshToken }, config = e
   return csrf;
 }
 
+export function ensureCsrfCookie(req, res, config = env) {
+  let csrfToken = req.cookies?.[COOKIES.CSRF] || null;
+  if (req.authSource === 'cookie' && !csrfToken) {
+    csrfToken = generateOpaqueToken(24);
+    const base = cookieBase(config);
+    res.cookie(COOKIES.CSRF, csrfToken, {
+      httpOnly: false,
+      secure: base.secure,
+      sameSite: base.sameSite,
+      path: '/',
+      maxAge: 7 * 24 * 60 * 60 * 1000,
+    });
+  }
+  return csrfToken;
+}
+
 export function clearAuthCookies(res, config = env) {
   const base = cookieBase(config);
   res.clearCookie(COOKIES.ONBOARDING, base);
