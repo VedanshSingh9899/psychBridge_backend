@@ -394,6 +394,9 @@ export function createFakePgPool() {
         base_state: p.base_state,
         base_city: p.base_city,
         category: p.category,
+        practitioner_tier: p.practitioner_tier || 'psychologist',
+        service_modes: p.service_modes || ['online'],
+        at_home_surcharge_inr: p.at_home_surcharge_inr ?? 1000,
         verification_stage: p.verification_stage,
         is_publicly_listed: p.is_publicly_listed,
         submitted_at: p.submitted_at,
@@ -699,6 +702,9 @@ export function createFakePgPool() {
           focus_areas: [],
           therapeutic_approaches: [],
           consultation_mode: null,
+          practitioner_tier: 'psychologist',
+          service_modes: ['online'],
+          at_home_surcharge_inr: 1000,
           session_fee_inr: null,
           opt_in_talk_now: true,
           short_bio: null,
@@ -950,11 +956,24 @@ export function createFakePgPool() {
         opt_in_talk_now: params[13],
         short_bio: params[14],
         payout_upi_encrypted: params[15],
+        practitioner_tier: params[16] || 'psychologist',
+        service_modes: params[17] || ['online'],
+        at_home_surcharge_inr: params[18] ?? 1000,
         verification_stage: 'submitted',
         is_publicly_listed: false,
         submitted_at: now,
       });
       return { rowCount: 1, rows: [] };
+    }
+
+    if (sql.startsWith('UPDATE practitioner_profiles SET practitioner_tier = $2')) {
+      const p = db.profiles.find((x) => x.account_id === params[0]);
+      if (p) {
+        p.practitioner_tier = params[1];
+        p.service_modes = params[2];
+        p.at_home_surcharge_inr = params[3];
+      }
+      return { rowCount: p ? 1 : 0, rows: [] };
     }
 
     if (sql === 'UPDATE practitioner_profiles SET availability_mode = $2 WHERE account_id = $1') {

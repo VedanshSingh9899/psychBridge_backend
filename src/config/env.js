@@ -125,6 +125,15 @@ export default {
   GOOGLE_STATE_TTL_SEC: Number(process.env.GOOGLE_STATE_TTL_SEC) || 600,
   GOOGLE_DEFAULT_INSTITUTE_ID: process.env.GOOGLE_DEFAULT_INSTITUTE_ID || '',
 
+  // ---- Payment Gateway & Booking Pricing ----
+  // PAYMENT_GATEWAY_PROVIDER: 'placeholder' (built-in sandbox with real HMAC verification) | 'razorpay' | 'stripe'
+  PAYMENT_GATEWAY_PROVIDER: (process.env.PAYMENT_GATEWAY_PROVIDER || 'placeholder').trim().toLowerCase(),
+  PAYMENT_GATEWAY_KEY_ID: (process.env.PAYMENT_GATEWAY_KEY_ID || '').trim(),
+  PAYMENT_GATEWAY_KEY_SECRET: (process.env.PAYMENT_GATEWAY_KEY_SECRET || '').trim(),
+  PAYMENT_WEBHOOK_SECRET: (process.env.PAYMENT_WEBHOOK_SECRET || '').trim(),
+  AT_HOME_PREMIUM_SURCHARGE_INR: Number(process.env.AT_HOME_PREMIUM_SURCHARGE_INR) || 1000,
+  GOLD_TIER_MIN_EXPERIENCE_YEARS: Number(process.env.GOLD_TIER_MIN_EXPERIENCE_YEARS) || 5,
+
   // Worker socket
   WORKER_SOCKET_HOST: process.env.WORKER_SOCKET_HOST || '127.0.0.1',
   WORKER_SOCKET_PORT: Number(process.env.WORKER_SOCKET_PORT) || 4500,

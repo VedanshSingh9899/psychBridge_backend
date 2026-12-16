@@ -28,7 +28,10 @@ import {
 } from '../../utils/fileSecurity.js';
 import {
   capabilitiesForStage,
+  DEFAULT_AT_HOME_SURCHARGE_INR,
   DOC_KIND_SET,
+  getTierMeta,
+  normalizeClientServiceModes,
   requiredDocumentsFor,
 } from './constants.js';
 import {
@@ -757,7 +760,8 @@ export function createProfessionalsService({
               p.application_code, p.provisional_code, p.full_legal_name, p.public_alias, p.dob,
               p.gender, p.base_state, p.base_city, p.geo_lat, p.geo_lng, p.linkedin_url,
               p.is_student_intern, p.category, p.custom_category, p.languages, p.focus_areas,
-              p.therapeutic_approaches, p.consultation_mode, p.session_fee_inr,
+              p.therapeutic_approaches, p.consultation_mode, p.practitioner_tier,
+              p.service_modes, p.at_home_surcharge_inr, p.session_fee_inr,
               p.opt_in_talk_now, p.short_bio, p.payout_upi_encrypted, p.verification_stage
        FROM accounts a
        JOIN practitioner_profiles p ON p.account_id = a.id
@@ -852,6 +856,13 @@ export function createProfessionalsService({
             focusAreas: Array.isArray(r.focus_areas) ? r.focus_areas : [],
             therapeuticApproaches: Array.isArray(r.therapeutic_approaches) ? r.therapeutic_approaches : [],
             modality: r.consultation_mode || 'online_chat_audio',
+            practitionerTier: r.practitioner_tier || 'psychologist',
+            serviceModes: normalizeClientServiceModes({
+              serviceModes: r.service_modes,
+              consultationMode: r.consultation_mode,
+              tier: r.practitioner_tier || 'psychologist',
+            }),
+            atHomeSurchargeInr: r.at_home_surcharge_inr ?? DEFAULT_AT_HOME_SURCHARGE_INR,
             sessionFeeInr: r.session_fee_inr ?? 0,
             optInTalkNowFreeQueue: r.opt_in_talk_now ?? true,
             associationMembership: cred?.association_membership || '',
@@ -1208,6 +1219,9 @@ export function createProfessionalsService({
              opt_in_talk_now        = $14,
              short_bio              = $15,
              payout_upi_encrypted   = $16,
+             practitioner_tier      = $17,
+             service_modes          = $18,
+             at_home_surcharge_inr  = $19,
              verification_stage     = 'submitted',
              is_publicly_listed     = FALSE,
              submitted_at           = now()
@@ -1229,6 +1243,9 @@ export function createProfessionalsService({
           clean.practice.optInTalkNow,
           clean.practice.shortBio,
           encryptedUpi,
+          clean.practice.practitionerTier,
+          clean.practice.serviceModes,
+          clean.practice.atHomeSurchargeInr,
         ],
       );
 
@@ -1405,6 +1422,9 @@ export function createProfessionalsService({
         submittedAtIso,
         estimatedSlaHours: '24–48 business hours',
         statutoryLookupQueue: clean.practice.statutoryGroup,
+        practitionerTier: clean.practice.practitionerTier,
+        tierLabel: getTierMeta(clean.practice.practitionerTier).label,
+        serviceModes: clean.practice.serviceModes,
         emailVerified: Boolean(acc.email_verified_at),
         phoneVerified: Boolean(acc.phone_verified_at),
         capabilities: capabilitiesForStage('submitted'),
@@ -1474,7 +1494,8 @@ export function createProfessionalsService({
               p.dob, p.gender, p.base_state, p.base_city, p.linkedin_url,
               p.is_student_intern, p.category, p.custom_category,
               p.languages, p.focus_areas, p.therapeutic_approaches,
-              p.consultation_mode, p.session_fee_inr, p.opt_in_talk_now, p.short_bio,
+              p.consultation_mode, p.practitioner_tier, p.service_modes, p.at_home_surcharge_inr,
+              p.session_fee_inr, p.opt_in_talk_now, p.short_bio,
               p.payout_upi_encrypted, p.payout_verified,
               p.verification_stage, p.is_publicly_listed, p.availability_mode,
               p.submitted_at, p.verified_at
@@ -1557,6 +1578,15 @@ export function createProfessionalsService({
         focusAreas: r.focus_areas,
         therapeuticApproaches: r.therapeutic_approaches,
         consultationMode: r.consultation_mode,
+        practitionerTier: r.practitioner_tier || 'psychologist',
+        tierLabel: getTierMeta(r.practitioner_tier || 'psychologist').label,
+        isPremiumEligible: (r.practitioner_tier || 'psychologist') === 'psychologist_gold',
+        serviceModes: normalizeClientServiceModes({
+          serviceModes: r.service_modes,
+          consultationMode: r.consultation_mode,
+          tier: r.practitioner_tier || 'psychologist',
+        }),
+        atHomeSurchargeInr: r.at_home_surcharge_inr ?? DEFAULT_AT_HOME_SURCHARGE_INR,
         sessionFeeInr: r.session_fee_inr,
         optInTalkNow: r.opt_in_talk_now,
         shortBio: r.short_bio,

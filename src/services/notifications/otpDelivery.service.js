@@ -319,6 +319,124 @@ export function createOtpDeliveryService(config = env, deps = {}) {
     return { delivered: true, mode: 'live', provider: info?.provider || emailClient.provider };
   }
 
+  async function sendBookingConfirmation({
+    email = null,
+    phoneE164 = null,
+    seekerAlias = 'Client',
+    practitionerName = 'Your Psychologist',
+    practitionerTierLabel = 'Psychologist',
+    serviceMode = 'online',
+    scheduledStartAt = null,
+    totalFeeInr = 0,
+    videoCallUrl = null,
+    bookingId = '',
+  }) {
+    const modeLabel =
+      serviceMode === 'online'
+        ? 'Online Video Consultation'
+        : serviceMode === 'at_home'
+          ? 'At Home Consultation (Premium)'
+          : 'Offline In-Person Consultation';
+    const timeLabel = scheduledStartAt
+      ? new Date(scheduledStartAt).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', dateStyle: 'medium', timeStyle: 'short' }) + ' IST'
+      : 'Scheduled Slot';
+
+    if (email && emailClient.isConfigured()) {
+      const safeAlias = escapeHtml(seekerAlias);
+      const safePrac = escapeHtml(practitionerName);
+      const safeTier = escapeHtml(practitionerTierLabel);
+      const safeMode = escapeHtml(modeLabel);
+      const safeTime = escapeHtml(timeLabel);
+      const safeVideoUrl = videoCallUrl ? escapeHtml(videoCallUrl) : null;
+
+      const videoBlock = safeVideoUrl
+        ? `
+          <div style="background: #F0FDFA; border: 1px solid #99F6E4; border-radius: 8px; padding: 14px; margin: 16px 0;">
+            <p style="font-size: 12px; font-weight: 700; color: #0F5257; margin: 0 0 8px;">INTERNAL VIDEO CONSULTATION LINK</p>
+            <a href="${safeVideoUrl}" style="display: inline-block; background: #0F5257; color: #FFFFFF; text-decoration: none; font-size: 13px; font-weight: 600; padding: 10px 18px; border-radius: 8px;">
+              Join Video Call
+            </a>
+            <p style="font-size: 11px; color: #475569; word-break: break-all; margin: 10px 0 0;">
+              Direct link: <a href="${safeVideoUrl}" style="color: #0F5257;">${safeVideoUrl}</a>
+            </p>
+          </div>`
+        : '';
+
+      const info = await emailClient.sendMail({
+        from: resolveFromAddress(config),
+        to: email,
+        subject: `psycBridge Booking Confirmed — ${modeLabel} with ${practitionerName}`,
+        text: `Hi ${seekerAlias},\n\nYour ${modeLabel} with ${practitionerName} (${practitionerTierLabel}) is confirmed for ${timeLabel}.\nTotal Paid: ₹${totalFeeInr}${videoCallUrl ? `\n\nJoin your internal psycBridge video call here:\n${videoCallUrl}` : ''}\n\nBooking Ref: ${bookingId}\n— psycBridge`,
+        html: `
+          <div style="font-family: Inter, Arial, sans-serif; max-width: 520px; margin: 0 auto; color: #0A2540; padding: 24px; border: 1px solid #E2E8F0; border-radius: 10px;">
+            <p style="font-size: 13px; font-weight: 700; color: #0F5257; margin: 0 0 8px;">psycBridge Care Booking</p>
+            <h2 style="font-size: 19px; margin: 0 0 12px;">Your consultation is confirmed</h2>
+            <p style="font-size: 14px; color: #334155; line-height: 1.5;">
+              Hi ${safeAlias}, your <strong>${safeMode}</strong> with <strong>${safePrac}</strong> (${safeTier}) is booked for <strong>${safeTime}</strong>.
+            </p>
+            <p style="font-size: 13px; color: #475569; margin: 8px 0;">Total Fee: <strong>₹${escapeHtml(String(totalFeeInr))}</strong></p>
+            ${videoBlock}
+            <p style="font-size: 12px; color: #64748B; margin: 16px 0 0;">Booking Reference: ${escapeHtml(bookingId)}</p>
+          </div>
+        `,
+      });
+      return {
+        delivered: true,
+        channel: 'email',
+        mode: 'live',
+        provider: info?.provider || emailClient.provider,
+        maskedTarget: maskEmail(email),
+      };
+    }
+
+    if (phoneE164) {
+      const provider = (config.SMS_PROVIDER || 'none').toLowerCase();
+      const fetchFn = deps.fetchImpl || globalThis.fetch;
+      const smsText = `psycBridge booking confirmed (${modeLabel} with ${practitionerName} on ${timeLabel}).${videoCallUrl ? ` Video link: ${videoCallUrl}` : ''}`;
+
+      if (provider === 'twilio' && config.TWILIO_ACCOUNT_SID && config.TWILIO_AUTH_TOKEN && config.TWILIO_FROM_NUMBER) {
+        const url = `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(config.TWILIO_ACCOUNT_SID)}/Messages.json`;
+        const form = new URLSearchParams({ To: phoneE164, From: config.TWILIO_FROM_NUMBER, Body: smsText });
+        const auth = Buffer.from(`${config.TWILIO_ACCOUNT_SID}:${config.TWILIO_AUTH_TOKEN}`).toString('base64');
+        const res = await fetchFn(url, {
+          method: 'POST',
+          headers: { Authorization: `Basic ${auth}`, 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: form.toString(),
+          signal: AbortSignal.timeout(8000),
+        });
+        if (res.ok) {
+          return { delivered: true, channel: 'phone', mode: 'live', provider: 'twilio', maskedTarget: maskPhone(phoneE164) };
+        }
+      }
+
+      logger.info(
+        `[booking-notification:dev_console] channel=phone target=${maskPhone(phoneE164)} mode=${serviceMode} booking=${bookingId}${videoCallUrl ? ` videoCallUrl=${videoCallUrl}` : ''}`,
+      );
+      return {
+        delivered: true,
+        channel: 'phone',
+        mode: 'dev_console',
+        provider: 'dev_console',
+        maskedTarget: maskPhone(phoneE164),
+      };
+    }
+
+    if (email) {
+      logger.info(
+        `[booking-notification:dev_console] channel=email target=${maskEmail(email)} mode=${serviceMode} booking=${bookingId}${videoCallUrl ? ` videoCallUrl=${videoCallUrl}` : ''}`,
+      );
+      return {
+        delivered: true,
+        channel: 'email',
+        mode: 'dev_console',
+        provider: 'dev_console',
+        maskedTarget: maskEmail(email),
+      };
+    }
+
+    return { delivered: false, channel: 'in_app', mode: 'in_app_only', provider: 'in_app', maskedTarget: null };
+  }
+
   return {
     sendOtp({ channel, target, otp, purpose, recipientName, ttlSec, verificationUrl = null }) {
       if (channel === 'phone') {
@@ -330,5 +448,6 @@ export function createOtpDeliveryService(config = env, deps = {}) {
     sendDecisionEmail,
     sendDocumentReviewEmail,
     sendCustomAdminEmail,
+    sendBookingConfirmation,
   };
 }

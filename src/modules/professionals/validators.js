@@ -5,12 +5,17 @@
 
 import {
   CATEGORIES,
+  CLIENT_SERVICE_MODE_SET,
   CONSULTATION_MODES,
+  DEFAULT_AT_HOME_SURCHARGE_INR,
   DEGREE_MODES,
   FOCUS_AREAS,
   GENDERS,
+  GOLD_MIN_EXPERIENCE_YEARS,
   LANGUAGES,
+  normalizeClientServiceModes,
   PRACTICE_SETTINGS,
+  PRACTITIONER_TIER_SET,
   QUALIFICATIONS,
   resolveStatutoryGroup,
   STATES_AND_UTS,
@@ -423,9 +428,65 @@ export function validateSubmitPayload(body = {}) {
   });
   if (approachesCheck.error) fields['practice.therapeuticApproaches'] = approachesCheck.error;
 
-  const modality = asTrimmedString(p.modality, 24);
+  // Practitioner tier ('psychologist' | 'psychologist_gold')
+  const rawTier = asNullableString(p.practitionerTier ?? p.tier, 24);
+  const practitionerTier = rawTier ? rawTier.toLowerCase() : 'psychologist';
+  if (!PRACTITIONER_TIER_SET.has(practitionerTier)) {
+    fields['practice.practitionerTier'] = 'Select a valid tier ("psychologist" or "psychologist_gold").';
+  } else if (practitionerTier === 'psychologist_gold') {
+    if (isStudent) {
+      fields['practice.practitionerTier'] =
+        'Student interns are not eligible for Psychologist Gold / Premium tier.';
+    } else if (Number.isNaN(experienceYears) || experienceYears < GOLD_MIN_EXPERIENCE_YEARS) {
+      fields['practice.practitionerTier'] =
+        `Psychologist Gold / Premium requires at least ${GOLD_MIN_EXPERIENCE_YEARS} years of clinical experience.`;
+    }
+  }
+
+  // Service modes (strictly 'online', 'offline', 'at_home' — never 'hybrid') + backward-compat modality
+  let serviceModes = [];
+  if (Array.isArray(p.serviceModes) && p.serviceModes.length > 0) {
+    const cleanedModes = [...new Set(p.serviceModes.map((m) => asTrimmedString(m, 24).toLowerCase()).filter(Boolean))];
+    const invalidModes = cleanedModes.filter((m) => !CLIENT_SERVICE_MODE_SET.has(m));
+    if (invalidModes.length > 0) {
+      fields['practice.serviceModes'] =
+        'Supported service modes are online, offline, and at_home (hybrid is not allowed).';
+    } else {
+      if (cleanedModes.includes('at_home') && practitionerTier !== 'psychologist_gold') {
+        fields['practice.serviceModes'] =
+          'At Home (Premium) consultations are only available for Psychologist Gold / Premium professionals.';
+      }
+      serviceModes = cleanedModes;
+    }
+  }
+
+  const rawModality = asTrimmedString(p.modality, 24).toLowerCase();
+  let modality = rawModality;
+  if (!modality && serviceModes.length > 0) {
+    modality =
+      serviceModes.includes('online')
+        ? 'online'
+        : serviceModes.includes('offline')
+          ? 'offline'
+          : 'at_home';
+  }
   if (!CONSULTATION_MODES.has(modality)) {
     fields['practice.modality'] = 'Select a valid consultation mode.';
+  }
+  if (serviceModes.length === 0 && CONSULTATION_MODES.has(modality)) {
+    serviceModes = normalizeClientServiceModes({
+      consultationMode: modality,
+      tier: practitionerTier,
+    });
+  }
+
+  const rawAtHomeSurcharge =
+    p.atHomeSurchargeInr === undefined || p.atHomeSurchargeInr === null || p.atHomeSurchargeInr === ''
+      ? DEFAULT_AT_HOME_SURCHARGE_INR
+      : p.atHomeSurchargeInr;
+  const atHomeSurchargeInr = Number.parseInt(String(rawAtHomeSurcharge), 10);
+  if (Number.isNaN(atHomeSurchargeInr) || atHomeSurchargeInr < 0 || atHomeSurchargeInr > 15000) {
+    fields['practice.atHomeSurchargeInr'] = 'At Home premium fee must be between ₹0 and ₹15,000.';
   }
 
   const rawFee = p.sessionFeeInr === undefined || p.sessionFeeInr === null || p.sessionFeeInr === '' ? 0 : p.sessionFeeInr;
@@ -445,7 +506,11 @@ export function validateSubmitPayload(body = {}) {
   const sameAsResidential = Boolean(a.sameAsResidential);
   const residentialAddress = validateAddressBlock(a.residentialAddress, 'addresses.residentialAddress', fields);
 
-  const hasInPerson = modality === 'in_person' || modality === 'hybrid';
+  const hasInPerson =
+    modality === 'in_person' ||
+    modality === 'hybrid' ||
+    modality === 'offline' ||
+    serviceModes.includes('offline');
   const clinicName = asNullableString(a.clinicName, 160);
   if (hasInPerson && (!clinicName || clinicName.length < 3)) {
     fields['addresses.clinicName'] = 'Clinic or hospital name is required for in-person consultations.';
@@ -509,6 +574,9 @@ export function validateSubmitPayload(body = {}) {
       focusAreas: focusCheck.value,
       therapeuticApproaches: approachesCheck.value,
       modality,
+      practitionerTier,
+      serviceModes,
+      atHomeSurchargeInr,
       sessionFeeInr,
       optInTalkNow: p.optInTalkNowFreeQueue === undefined ? true : Boolean(p.optInTalkNowFreeQueue),
       associationMembership: asNullableString(p.associationMembership, 160),

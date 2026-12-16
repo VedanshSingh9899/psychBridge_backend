@@ -16,7 +16,13 @@ import {
   buildPractitionerFolderName,
   sanitizeOriginalFilename,
 } from '../../utils/fileSecurity.js';
-import { requiredDocumentsFor } from '../professionals/constants.js';
+import {
+  DEFAULT_AT_HOME_SURCHARGE_INR,
+  getTierMeta,
+  normalizeClientServiceModes,
+  PRACTITIONER_TIER_SET,
+  requiredDocumentsFor,
+} from '../professionals/constants.js';
 import { createRefreshTokenPair, revokeJti } from '../professionals/tokens.js';
 import { httpError, normalizeEmail } from '../professionals/validators.js';
 
@@ -355,8 +361,8 @@ export function createAdminService({ pool, kv, storage, otpDelivery, config = en
         `SELECT a.id, a.email, a.phone_e164, a.status AS account_status,
                 a.email_verified_at, a.phone_verified_at, a.created_at,
                 p.application_code, p.provisional_code, p.full_legal_name,
-                p.base_state, p.base_city, p.category, p.verification_stage,
-                p.is_publicly_listed, p.submitted_at, p.verified_at,
+                p.base_state, p.base_city, p.category, p.practitioner_tier, p.service_modes,
+                p.verification_stage, p.is_publicly_listed, p.submitted_at, p.verified_at,
                 c.statutory_group, c.highest_qualification, c.license_number, c.psv_status,
                 (
                   SELECT COUNT(*)::int FROM practitioner_documents d
@@ -414,6 +420,13 @@ export function createAdminService({ pool, kv, storage, otpDelivery, config = en
         applicationId: r.application_code,
         temporaryLoginId: r.provisional_code,
         category: r.category,
+        practitionerTier: r.practitioner_tier || 'psychologist',
+        tierLabel: getTierMeta(r.practitioner_tier || 'psychologist').label,
+        isPremiumEligible: (r.practitioner_tier || 'psychologist') === 'psychologist_gold',
+        serviceModes: normalizeClientServiceModes({
+          serviceModes: r.service_modes,
+          tier: r.practitioner_tier || 'psychologist',
+        }),
         statutoryGroup: r.statutory_group || null,
         highestQualification: r.highest_qualification || null,
         licenseNumber: r.license_number || null,
@@ -459,7 +472,8 @@ export function createAdminService({ pool, kv, storage, otpDelivery, config = en
               p.dob, p.gender, p.base_state, p.base_city, p.linkedin_url,
               p.is_student_intern, p.category, p.custom_category,
               p.languages, p.focus_areas, p.therapeutic_approaches,
-              p.consultation_mode, p.session_fee_inr, p.opt_in_talk_now, p.short_bio,
+              p.consultation_mode, p.practitioner_tier, p.service_modes, p.at_home_surcharge_inr,
+              p.session_fee_inr, p.opt_in_talk_now, p.short_bio,
               p.payout_upi_encrypted, p.payout_verified,
               p.verification_stage, p.is_publicly_listed, p.availability_mode,
               p.submitted_at, p.verified_at
@@ -575,6 +589,15 @@ export function createAdminService({ pool, kv, storage, otpDelivery, config = en
         focusAreas: r.focus_areas,
         therapeuticApproaches: r.therapeutic_approaches,
         consultationMode: r.consultation_mode,
+        practitionerTier: r.practitioner_tier || 'psychologist',
+        tierLabel: getTierMeta(r.practitioner_tier || 'psychologist').label,
+        isPremiumEligible: (r.practitioner_tier || 'psychologist') === 'psychologist_gold',
+        serviceModes: normalizeClientServiceModes({
+          serviceModes: r.service_modes,
+          consultationMode: r.consultation_mode,
+          tier: r.practitioner_tier || 'psychologist',
+        }),
+        atHomeSurchargeInr: r.at_home_surcharge_inr ?? DEFAULT_AT_HOME_SURCHARGE_INR,
         sessionFeeInr: r.session_fee_inr,
         optInTalkNow: r.opt_in_talk_now,
         shortBio: r.short_bio,
@@ -1181,6 +1204,93 @@ export function createAdminService({ pool, kv, storage, otpDelivery, config = en
   }
 
   // --------------------------------------------------------------------------
+  // 4B. ASSIGN / UPDATE PRACTITIONER TIER (Psychologist vs Psychologist Gold / Premium)
+  // --------------------------------------------------------------------------
+  async function updatePractitionerTier(actor, accountId, body = {}, meta = {}) {
+    if (!UUID_RE.test(String(accountId || ''))) {
+      throw httpError(404, 'REGISTRATION_NOT_FOUND', 'Registration record not found.');
+    }
+
+    const tier = String(body?.practitionerTier ?? body?.tier ?? '').trim().toLowerCase();
+    if (!PRACTITIONER_TIER_SET.has(tier)) {
+      throw httpError(400, 'VALIDATION_ERROR', 'practitionerTier must be "psychologist" or "psychologist_gold".');
+    }
+
+    const res = await pool.query(
+      `SELECT a.id, p.practitioner_tier, p.service_modes, p.consultation_mode, p.at_home_surcharge_inr
+       FROM accounts a
+       JOIN practitioner_profiles p ON p.account_id = a.id
+       WHERE a.id = $1 AND a.primary_role = 'practitioner'`,
+      [accountId],
+    );
+    if (res.rowCount === 0) {
+      throw httpError(404, 'REGISTRATION_NOT_FOUND', 'Registration record not found.');
+    }
+    const curr = res.rows[0];
+    const currentModes = normalizeClientServiceModes({
+      serviceModes: curr.service_modes,
+      consultationMode: curr.consultation_mode,
+      tier,
+    });
+
+    const nextModesSet = new Set(currentModes);
+    if (tier === 'psychologist_gold') {
+      if (body.enableAtHome !== false) {
+        nextModesSet.add('at_home');
+      }
+    } else {
+      nextModesSet.delete('at_home');
+    }
+    const nextModes = normalizeClientServiceModes({
+      serviceModes: [...nextModesSet],
+      tier,
+    });
+
+    let nextSurcharge = curr.at_home_surcharge_inr ?? DEFAULT_AT_HOME_SURCHARGE_INR;
+    if (body.atHomeSurchargeInr !== undefined && body.atHomeSurchargeInr !== null && body.atHomeSurchargeInr !== '') {
+      const parsed = Number.parseInt(String(body.atHomeSurchargeInr), 10);
+      if (Number.isNaN(parsed) || parsed < 0 || parsed > 15000) {
+        throw httpError(400, 'VALIDATION_ERROR', 'atHomeSurchargeInr must be between 0 and 15000.');
+      }
+      nextSurcharge = parsed;
+    }
+
+    await pool.query(
+      `UPDATE practitioner_profiles
+       SET practitioner_tier = $2,
+           service_modes = $3,
+           at_home_surcharge_inr = $4
+       WHERE account_id = $1`,
+      [accountId, tier, nextModes, nextSurcharge],
+    );
+
+    await writeAudit(pool, {
+      actorId: actor.accountId,
+      actorRole: actor.role,
+      action: 'ADMIN_PRACTITIONER_TIER_UPDATED',
+      targetType: 'practitioner_profile',
+      targetId: accountId,
+      reason: body?.note ? String(body.note).trim().slice(0, 250) : null,
+      metadata: {
+        previousTier: curr.practitioner_tier || 'psychologist',
+        practitionerTier: tier,
+        serviceModes: nextModes,
+        atHomeSurchargeInr: nextSurcharge,
+      },
+      meta,
+    });
+
+    return {
+      accountId,
+      practitionerTier: tier,
+      tierLabel: getTierMeta(tier).label,
+      isPremiumEligible: tier === 'psychologist_gold',
+      serviceModes: nextModes,
+      atHomeSurchargeInr: nextSurcharge,
+    };
+  }
+
+  // --------------------------------------------------------------------------
   // 5. DIRECT ADMIN EMAIL TO PRACTITIONER
   // --------------------------------------------------------------------------
   async function notifyPractitioner(actor, accountId, body = {}, meta = {}) {
@@ -1305,6 +1415,7 @@ export function createAdminService({ pool, kv, storage, otpDelivery, config = en
     reviewDocument,
     approveAllDocuments,
     decideRegistration,
+    updatePractitionerTier,
     notifyPractitioner,
     getLiveQueue,
     listAuditLogs,

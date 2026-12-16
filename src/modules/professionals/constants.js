@@ -27,7 +27,114 @@ export const CONSULTATION_MODES = new Set([
   'online_video',
   'in_person',
   'hybrid',
+  'online',
+  'offline',
+  'at_home',
 ]);
+
+// Canonical client-facing service modes (strictly 3 options — NO "hybrid")
+export const CLIENT_SERVICE_MODES = Object.freeze(['online', 'offline', 'at_home']);
+export const CLIENT_SERVICE_MODE_SET = new Set(CLIENT_SERVICE_MODES);
+
+export const DEFAULT_AT_HOME_SURCHARGE_INR = 1000;
+export const GOLD_MIN_EXPERIENCE_YEARS = 5;
+
+export const CLIENT_SERVICE_MODE_META = Object.freeze({
+  online: Object.freeze({
+    id: 'online',
+    label: 'Online',
+    subtitle: 'Encrypted in-app video consultation — internal call link generated & sent automatically',
+    isPremium: false,
+    requiresGoldTier: false,
+  }),
+  offline: Object.freeze({
+    id: 'offline',
+    label: 'Offline',
+    subtitle: 'In-person clinic consultation at a verified practice address',
+    isPremium: false,
+    requiresGoldTier: false,
+  }),
+  at_home: Object.freeze({
+    id: 'at_home',
+    label: 'At Home',
+    badge: 'Premium',
+    subtitle: 'Private in-home consultation with an experienced Psychologist Gold / Premium clinician',
+    isPremium: true,
+    requiresGoldTier: true,
+    defaultSurchargeInr: DEFAULT_AT_HOME_SURCHARGE_INR,
+  }),
+});
+
+export const PRACTITIONER_TIERS = Object.freeze(['psychologist', 'psychologist_gold']);
+export const PRACTITIONER_TIER_SET = new Set(PRACTITIONER_TIERS);
+
+export const PRACTITIONER_TIER_META = Object.freeze({
+  psychologist: Object.freeze({
+    id: 'psychologist',
+    label: 'Psychologist',
+    shortLabel: 'Standard',
+    description: 'Verified mental health professional eligible for standard Online and Offline bookings.',
+    isPremiumEligible: false,
+    eligibleServiceModes: Object.freeze(['online', 'offline']),
+    defaultBaseFeeInr: 800,
+  }),
+  psychologist_gold: Object.freeze({
+    id: 'psychologist_gold',
+    label: 'Psychologist Gold / Premium',
+    shortLabel: 'Gold / Premium',
+    description:
+      'Experienced senior professional (5+ years or board-designated) eligible for both standard (Online, Offline) and premium (At Home) bookings.',
+    isPremiumEligible: true,
+    eligibleServiceModes: Object.freeze(['online', 'offline', 'at_home']),
+    defaultBaseFeeInr: 1500,
+  }),
+});
+
+export function getTierMeta(tier) {
+  return PRACTITIONER_TIER_META[tier] || PRACTITIONER_TIER_META.psychologist;
+}
+
+/**
+ * Normalizes practitioner service modes to strictly client-safe options:
+ * ['online', 'offline', 'at_home'] — NEVER returns 'hybrid'.
+ */
+export function normalizeClientServiceModes({ serviceModes, consultationMode, tier = 'psychologist' } = {}) {
+  const isGold = tier === 'psychologist_gold';
+  const result = new Set();
+
+  if (Array.isArray(serviceModes) && serviceModes.length > 0) {
+    for (const raw of serviceModes) {
+      const m = String(raw || '').trim().toLowerCase();
+      if (m === 'online' || m === 'online_video' || m === 'online_chat_audio') result.add('online');
+      else if (m === 'offline' || m === 'in_person') result.add('offline');
+      else if (m === 'at_home' && isGold) result.add('at_home');
+      else if (m === 'hybrid') {
+        result.add('online');
+        result.add('offline');
+      }
+    }
+  } else if (consultationMode) {
+    const cm = String(consultationMode).trim().toLowerCase();
+    if (cm === 'online' || cm === 'online_video' || cm === 'online_chat_audio') {
+      result.add('online');
+    } else if (cm === 'offline' || cm === 'in_person') {
+      result.add('offline');
+    } else if (cm === 'hybrid') {
+      result.add('online');
+      result.add('offline');
+    } else if (cm === 'at_home') {
+      if (isGold) result.add('at_home');
+      else result.add('online');
+    }
+  }
+
+  if (result.size === 0) {
+    result.add('online');
+  }
+
+  // Deterministic order: online, offline, at_home
+  return CLIENT_SERVICE_MODES.filter((mode) => result.has(mode) && (mode !== 'at_home' || isGold));
+}
 
 export const PRACTICE_SETTINGS = new Set([
   'online_home',

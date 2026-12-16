@@ -13,6 +13,8 @@ import { createProfessionalsRouter } from './modules/professionals/routes.js';
 import { createAdminRouter } from './modules/admin/routes.js';
 import { createSeekersRouter } from './modules/seekers/routes.js';
 import { createTalkNowRouter } from './modules/talkNow/routes.js';
+import { createBookingsRouter } from './modules/bookings/routes.js';
+import { createPaymentsRouter } from './modules/payments/routes.js';
 import { createCorsOptions, securityHeadersMiddleware } from './modules/professionals/middleware.js';
 
 const app = express();
@@ -42,7 +44,14 @@ app.use((req, res, next) => {
 
 app.use(securityHeadersMiddleware);
 app.use(cors(createCorsOptions(env)));
-app.use(express.json({ limit: '64kb' }));
+app.use(
+  express.json({
+    limit: '64kb',
+    verify: (req, _res, buf) => {
+      req.rawBody = buf.toString('utf8');
+    },
+  }),
+);
 app.use(`${API_PREFIX}/avatars`, express.static('src/storage/processed'));
 app.use(`${API_PREFIX}/avatars`, express.static('storage/processed'));
 app.use(`${API_PREFIX}/avatars`, avatarRoutes);
@@ -50,6 +59,8 @@ app.use(`${API_PREFIX}/auth`, auth);
 app.use(`${API_PREFIX}/api/v1/professionals`, createProfessionalsRouter());
 app.use(`${API_PREFIX}/api/v1/admin`, createAdminRouter());
 app.use(`${API_PREFIX}/api/v1/seekers`, createSeekersRouter());
+app.use(`${API_PREFIX}/api/v1/bookings`, createBookingsRouter());
+app.use(`${API_PREFIX}/api/v1/payments`, createPaymentsRouter());
 app.use(`${API_PREFIX}/api/v1`, createTalkNowRouter());
 
 app.get(`/`, (req, res) => {

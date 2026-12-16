@@ -8,6 +8,7 @@ import crypto from 'node:crypto';
 import env from '../../config/env.js';
 import { resolvePiiKey, sha256Hex } from '../../utils/crypto.js';
 import { httpError } from '../professionals/validators.js';
+import { getTalkAnonymouslyPlan } from '../payments/gateway.js';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -151,12 +152,16 @@ export function createTalkNowService({ pool, kv, config = env }) {
     const genderPref = body.gender_pref && ['any', 'female', 'male', 'nonbinary'].includes(body.gender_pref)
       ? body.gender_pref
       : null;
+    const paymentOrderId = body.payment_order_id ? String(body.payment_order_id).trim() : null;
 
     if (!deviceUuid) {
       throw httpError(400, 'VALIDATION_ERROR', 'device_uuid is required.');
     }
     if (!['hi', 'en'].includes(lang)) {
       throw httpError(400, 'VALIDATION_ERROR', 'lang must be "hi" or "en".');
+    }
+    if (paymentOrderId && !UUID_RE.test(paymentOrderId)) {
+      throw httpError(400, 'VALIDATION_ERROR', 'payment_order_id must be a valid UUID.');
     }
 
     const fingerprint = sha256Hex(deviceUuid);
@@ -228,6 +233,36 @@ export function createTalkNowService({ pool, kv, config = env }) {
         );
       }
 
+      // Validate optional captured payment order for paid "Talk Anonymously" pass
+      let paidPlan = null;
+      if (paymentOrderId) {
+        const payRes = await client.query(
+          `SELECT id, purpose, status, plan_code, seeker_account_id, seeker_device_id, support_case_id
+           FROM payment_orders
+           WHERE id = $1
+           FOR UPDATE`,
+          [paymentOrderId],
+        );
+        if (payRes.rowCount === 0) {
+          throw httpError(404, 'PAYMENT_ORDER_NOT_FOUND', 'Payment order not found.');
+        }
+        const po = payRes.rows[0];
+        const ownedBySeeker = Boolean(po.seeker_account_id && seekerAccountId && po.seeker_account_id === seekerAccountId);
+        const ownedByDevice = Boolean(po.seeker_device_id && po.seeker_device_id === dev.id);
+        if (!ownedBySeeker && !ownedByDevice) {
+          throw httpError(404, 'PAYMENT_ORDER_NOT_FOUND', 'Payment order not found.');
+        }
+        if (po.purpose !== 'talk_anonymously' || po.status !== 'captured') {
+          throw httpError(402, 'PAYMENT_REQUIRED', 'Complete Talk Anonymously payment before starting this paid session.');
+        }
+        paidPlan = getTalkAnonymouslyPlan(po.plan_code) || {
+          id: po.plan_code || 'talk_anon_30m',
+          durationMin: 30,
+          wrapAtSec: 1500,
+          hardCloseAtSec: 1800,
+        };
+      }
+
       // Reuse an existing open queued/in_session case for this device instead of duplicating
       const openCaseRes = await client.query(
         `SELECT id, seeker_alias, status, active_session_id, created_at
@@ -241,8 +276,8 @@ export function createTalkNowService({ pool, kv, config = env }) {
       let caseRow = openCaseRes.rows[0] || null;
 
       if (!caseRow) {
-        // Enforce 24h free window when configured (production)
-        if (freeWindowSec > 0 && dev.last_free_session_at) {
+        // Enforce 24h free window when configured (production), unless backed by a captured Talk Anonymously pass
+        if (!paidPlan && freeWindowSec > 0 && dev.last_free_session_at) {
           const elapsedSec = Math.floor((Date.now() - new Date(dev.last_free_session_at).getTime()) / 1000);
           if (elapsedSec < freeWindowSec) {
             throw httpError(429, 'FREE_LIMIT', 'One free Talk Now session per 24 hours.', {
@@ -265,6 +300,17 @@ export function createTalkNowService({ pool, kv, config = env }) {
           [dev.id, dev.current_alias, lang, genderPref],
         );
         caseRow = insCase.rows[0];
+      }
+
+      if (paymentOrderId && paidPlan && caseRow?.id) {
+        await client.query(
+          `UPDATE support_cases SET payment_order_id = $2 WHERE id = $1`,
+          [caseRow.id, paymentOrderId],
+        );
+        await client.query(
+          `UPDATE payment_orders SET support_case_id = COALESCE(support_case_id, $2) WHERE id = $1`,
+          [paymentOrderId, caseRow.id],
+        );
       }
 
       if (seekerAccountId && caseRow?.id) {
@@ -299,6 +345,14 @@ export function createTalkNowService({ pool, kv, config = env }) {
         eta_min: etaFor(position, online || 1),
         hours_open: openNow,
         next_slot: openNow ? undefined : nextSlotIso(),
+        ...(paidPlan
+          ? {
+              paid_pass: true,
+              payment_order_id: paymentOrderId,
+              plan_code: paidPlan.id,
+              duration_min: paidPlan.durationMin,
+            }
+          : {}),
       };
     } catch (err) {
       await client.query('ROLLBACK').catch(() => {});
@@ -478,7 +532,7 @@ export function createTalkNowService({ pool, kv, config = env }) {
     try {
       await client.query('BEGIN');
       const caseRes = await client.query(
-        `SELECT id, seeker_alias, lang, risk_level, status
+        `SELECT id, seeker_alias, lang, risk_level, status, payment_order_id
          FROM support_cases
          WHERE id = $1
          FOR UPDATE`,
@@ -495,12 +549,26 @@ export function createTalkNowService({ pool, kv, config = env }) {
         throw httpError(409, 'CASE_NOT_QUEUED', 'This case has already been accepted or closed.');
       }
 
+      let sessionKind = 'free_talk_now';
+      let wrapAtSec = 480;
+      let hardCloseAtSec = 600;
+      if (c.payment_order_id) {
+        const payRes = await client.query(
+          `SELECT plan_code FROM payment_orders WHERE id = $1 AND status = 'captured' LIMIT 1`,
+          [c.payment_order_id],
+        );
+        const plan = payRes.rowCount > 0 ? getTalkAnonymouslyPlan(payRes.rows[0].plan_code) : null;
+        sessionKind = 'talk_anonymously_paid';
+        wrapAtSec = plan?.wrapAtSec || 1500;
+        hardCloseAtSec = plan?.hardCloseAtSec || 1800;
+      }
+
       const responderId = await ensurePilotListener(client, body.listener_id || 'listener-1');
       const sessRes = await client.query(
-        `INSERT INTO talk_sessions (case_id, responder_account_id, responder_role, channel)
-         VALUES ($1, $2, 'listener', $3)
+        `INSERT INTO talk_sessions (case_id, responder_account_id, responder_role, session_kind, channel, wrap_at_sec, hard_close_at_sec)
+         VALUES ($1, $2, 'listener', $3, $4, $5, $6)
          RETURNING id, wrap_at_sec, hard_close_at_sec`,
-        [caseId, responderId, channel],
+        [caseId, responderId, sessionKind, channel, wrapAtSec, hardCloseAtSec],
       );
       const sess = sessRes.rows[0];
 

@@ -233,7 +233,12 @@ CREATE TABLE IF NOT EXISTS practitioner_profiles (
   focus_areas            TEXT[] NOT NULL DEFAULT '{}',
   therapeutic_approaches TEXT[] NOT NULL DEFAULT '{}',
   consultation_mode      VARCHAR(24) NOT NULL DEFAULT 'online_chat_audio'
-                         CHECK (consultation_mode IN ('online_chat_audio', 'online_video', 'in_person', 'hybrid')),
+                         CHECK (consultation_mode IN ('online_chat_audio', 'online_video', 'in_person', 'hybrid', 'online', 'offline', 'at_home')),
+  practitioner_tier      VARCHAR(24) NOT NULL DEFAULT 'psychologist'
+                         CHECK (practitioner_tier IN ('psychologist', 'psychologist_gold')),
+  service_modes          TEXT[] NOT NULL DEFAULT ARRAY['online'],
+  at_home_surcharge_inr  INT NOT NULL DEFAULT 1000
+                         CHECK (at_home_surcharge_inr BETWEEN 0 AND 15000),
   session_fee_inr        INT NOT NULL DEFAULT 0
                          CHECK (session_fee_inr BETWEEN 0 AND 20000),
   opt_in_talk_now        BOOLEAN NOT NULL DEFAULT TRUE,
@@ -515,8 +520,8 @@ CREATE TABLE IF NOT EXISTS talk_sessions (
   responder_account_id  UUID NOT NULL REFERENCES accounts(id) ON DELETE RESTRICT,
   responder_role        VARCHAR(20) NOT NULL
                         CHECK (responder_role IN ('listener', 'practitioner')),
-  session_kind          VARCHAR(20) NOT NULL DEFAULT 'free_talk_now'
-                        CHECK (session_kind IN ('free_talk_now', 'followup_paid', 'pro_bono')),
+  session_kind          VARCHAR(24) NOT NULL DEFAULT 'free_talk_now'
+                        CHECK (session_kind IN ('free_talk_now', 'followup_paid', 'pro_bono', 'talk_anonymously_paid')),
   channel               VARCHAR(16) NOT NULL DEFAULT 'chat'
                         CHECK (channel IN ('chat', 'audio', 'video')),
   wrap_at_sec           INT NOT NULL DEFAULT 480,
@@ -766,40 +771,198 @@ CREATE INDEX IF NOT EXISTS idx_availability_practitioner
   ON practitioner_availability_slots(practitioner_id, is_active);
 
 CREATE TABLE IF NOT EXISTS consultation_bookings (
-  id                 UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  case_id            UUID REFERENCES support_cases(id) ON DELETE SET NULL,
-  seeker_account_id  UUID REFERENCES accounts(id) ON DELETE SET NULL,
-  seeker_device_id   UUID REFERENCES seeker_devices(id) ON DELETE SET NULL,
-  practitioner_id    UUID NOT NULL REFERENCES practitioner_profiles(account_id) ON DELETE RESTRICT,
-  scheduled_start_at TIMESTAMPTZ NOT NULL,
-  scheduled_end_at   TIMESTAMPTZ NOT NULL,
-  modality           VARCHAR(24) NOT NULL
-                     CHECK (modality IN ('online_chat_audio', 'online_video', 'in_person')),
-  fee_inr            INT NOT NULL DEFAULT 0 CHECK (fee_inr BETWEEN 0 AND 20000),
-  payment_mode       VARCHAR(28) NOT NULL DEFAULT 'direct_upi_zero_comm'
-                     CHECK (payment_mode IN ('pro_bono', 'direct_upi_zero_comm', 'gateway_escrow')),
-  payment_reference  VARCHAR(100),
-  status             VARCHAR(28) NOT NULL DEFAULT 'requested'
-                     CHECK (status IN (
-                       'requested',
-                       'confirmed',
-                       'completed',
-                       'cancelled_by_seeker',
-                       'cancelled_by_practitioner',
-                       'no_show'
-                     )),
-  created_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
-  updated_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
+  id                      UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  case_id                 UUID REFERENCES support_cases(id) ON DELETE SET NULL,
+  seeker_account_id       UUID REFERENCES accounts(id) ON DELETE SET NULL,
+  seeker_device_id        UUID REFERENCES seeker_devices(id) ON DELETE SET NULL,
+  practitioner_id         UUID NOT NULL REFERENCES practitioner_profiles(account_id) ON DELETE RESTRICT,
+  scheduled_start_at      TIMESTAMPTZ NOT NULL,
+  scheduled_end_at        TIMESTAMPTZ NOT NULL,
+  modality                VARCHAR(24) NOT NULL
+                          CHECK (modality IN ('online', 'offline', 'at_home', 'online_chat_audio', 'online_video', 'in_person')),
+  service_mode            VARCHAR(20) NOT NULL DEFAULT 'online'
+                          CHECK (service_mode IN ('online', 'offline', 'at_home')),
+  practitioner_tier       VARCHAR(24) NOT NULL DEFAULT 'psychologist'
+                          CHECK (practitioner_tier IN ('psychologist', 'psychologist_gold')),
+  base_fee_inr            INT NOT NULL DEFAULT 0 CHECK (base_fee_inr BETWEEN 0 AND 30000),
+  service_premium_inr     INT NOT NULL DEFAULT 0 CHECK (service_premium_inr BETWEEN 0 AND 15000),
+  fee_inr                 INT NOT NULL DEFAULT 0 CHECK (fee_inr BETWEEN 0 AND 45000),
+  payment_mode            VARCHAR(28) NOT NULL DEFAULT 'gateway_escrow'
+                          CHECK (payment_mode IN ('pro_bono', 'direct_upi_zero_comm', 'gateway_escrow')),
+  payment_status          VARCHAR(24) NOT NULL DEFAULT 'pending'
+                          CHECK (payment_status IN ('not_required', 'pending', 'paid', 'failed', 'refunded')),
+  payment_order_id        UUID,
+  payment_reference       VARCHAR(100),
+  video_room_id           VARCHAR(64) UNIQUE,
+  video_join_token_sha256 CHAR(64),
+  video_call_url          VARCHAR(255),
+  video_link_sent_at      TIMESTAMPTZ,
+  home_address_encrypted  TEXT,
+  home_city               VARCHAR(80),
+  home_pincode            CHAR(6) CHECK (home_pincode IS NULL OR home_pincode ~ '^[1-9][0-9]{5}$'),
+  client_notes            VARCHAR(500),
+  status                  VARCHAR(28) NOT NULL DEFAULT 'pending_payment'
+                          CHECK (status IN (
+                            'pending_payment',
+                            'requested',
+                            'confirmed',
+                            'completed',
+                            'cancelled_by_seeker',
+                            'cancelled_by_practitioner',
+                            'no_show'
+                          )),
+  created_at              TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at              TIMESTAMPTZ NOT NULL DEFAULT now(),
   CONSTRAINT chk_booking_window CHECK (scheduled_end_at > scheduled_start_at)
 );
 
 CREATE INDEX IF NOT EXISTS idx_bookings_practitioner_time
   ON consultation_bookings(practitioner_id, scheduled_start_at)
-  WHERE status IN ('requested', 'confirmed');
+  WHERE status IN ('pending_payment', 'requested', 'confirmed');
+CREATE INDEX IF NOT EXISTS idx_bookings_seeker
+  ON consultation_bookings(seeker_account_id, created_at DESC)
+  WHERE seeker_account_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_bookings_video_room
+  ON consultation_bookings(video_room_id)
+  WHERE video_room_id IS NOT NULL;
 
 DROP TRIGGER IF EXISTS trg_bookings_updated_at ON consultation_bookings;
 CREATE TRIGGER trg_bookings_updated_at
   BEFORE UPDATE ON consultation_bookings
   FOR EACH ROW EXECUTE FUNCTION set_row_updated_at();
+
+-- ============================================================================
+-- DOMAIN 8: PAYMENT GATEWAY ORDERS (SESSION BOOKINGS & TALK ANONYMOUSLY)
+-- ============================================================================
+
+CREATE TABLE IF NOT EXISTS payment_orders (
+  id                  UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  purpose             VARCHAR(32) NOT NULL
+                      CHECK (purpose IN ('session_booking', 'talk_anonymously')),
+  booking_id          UUID REFERENCES consultation_bookings(id) ON DELETE SET NULL,
+  support_case_id     UUID REFERENCES support_cases(id) ON DELETE SET NULL,
+  seeker_account_id   UUID REFERENCES accounts(id) ON DELETE SET NULL,
+  seeker_device_id    UUID REFERENCES seeker_devices(id) ON DELETE SET NULL,
+  plan_code           VARCHAR(48),
+  provider            VARCHAR(24) NOT NULL DEFAULT 'placeholder'
+                      CHECK (provider IN ('placeholder', 'razorpay', 'stripe')),
+  provider_mode       VARCHAR(16) NOT NULL DEFAULT 'placeholder'
+                      CHECK (provider_mode IN ('placeholder', 'live')),
+  provider_order_id   VARCHAR(100) NOT NULL UNIQUE,
+  provider_payment_id VARCHAR(100) UNIQUE,
+  amount_inr          INT NOT NULL CHECK (amount_inr BETWEEN 0 AND 100000),
+  amount_paise        INT NOT NULL CHECK (amount_paise BETWEEN 0 AND 10000000),
+  currency            CHAR(3) NOT NULL DEFAULT 'INR',
+  status              VARCHAR(24) NOT NULL DEFAULT 'created'
+                      CHECK (status IN ('created', 'authorized', 'captured', 'failed', 'refunded', 'expired')),
+  payment_method      VARCHAR(32),
+  signature_verified  BOOLEAN NOT NULL DEFAULT FALSE,
+  metadata            JSONB NOT NULL DEFAULT '{}'::jsonb,
+  paid_at             TIMESTAMPTZ,
+  created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at          TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_payment_orders_seeker
+  ON payment_orders(seeker_account_id, created_at DESC)
+  WHERE seeker_account_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_payment_orders_booking
+  ON payment_orders(booking_id)
+  WHERE booking_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_payment_orders_purpose_status
+  ON payment_orders(purpose, status, created_at DESC);
+
+DROP TRIGGER IF EXISTS trg_payment_orders_updated_at ON payment_orders;
+CREATE TRIGGER trg_payment_orders_updated_at
+  BEFORE UPDATE ON payment_orders
+  FOR EACH ROW EXECUTE FUNCTION set_row_updated_at();
+
+-- Idempotent forward-migration upgrades for existing databases
+DO $$
+BEGIN
+  -- practitioner_profiles tier & service modes
+  ALTER TABLE practitioner_profiles
+    ADD COLUMN IF NOT EXISTS practitioner_tier VARCHAR(24) NOT NULL DEFAULT 'psychologist';
+  ALTER TABLE practitioner_profiles
+    ADD COLUMN IF NOT EXISTS service_modes TEXT[] NOT NULL DEFAULT ARRAY['online'];
+  ALTER TABLE practitioner_profiles
+    ADD COLUMN IF NOT EXISTS at_home_surcharge_inr INT NOT NULL DEFAULT 1000;
+
+  -- consultation_bookings service modes, tiers, internal video call & payment links
+  ALTER TABLE consultation_bookings
+    ADD COLUMN IF NOT EXISTS service_mode VARCHAR(20) NOT NULL DEFAULT 'online';
+  ALTER TABLE consultation_bookings
+    ADD COLUMN IF NOT EXISTS practitioner_tier VARCHAR(24) NOT NULL DEFAULT 'psychologist';
+  ALTER TABLE consultation_bookings
+    ADD COLUMN IF NOT EXISTS base_fee_inr INT NOT NULL DEFAULT 0;
+  ALTER TABLE consultation_bookings
+    ADD COLUMN IF NOT EXISTS service_premium_inr INT NOT NULL DEFAULT 0;
+  ALTER TABLE consultation_bookings
+    ADD COLUMN IF NOT EXISTS payment_status VARCHAR(24) NOT NULL DEFAULT 'pending';
+  ALTER TABLE consultation_bookings
+    ADD COLUMN IF NOT EXISTS payment_order_id UUID;
+  ALTER TABLE consultation_bookings
+    ADD COLUMN IF NOT EXISTS video_room_id VARCHAR(64);
+  ALTER TABLE consultation_bookings
+    ADD COLUMN IF NOT EXISTS video_join_token_sha256 CHAR(64);
+  ALTER TABLE consultation_bookings
+    ADD COLUMN IF NOT EXISTS video_call_url VARCHAR(255);
+  ALTER TABLE consultation_bookings
+    ADD COLUMN IF NOT EXISTS video_link_sent_at TIMESTAMPTZ;
+  ALTER TABLE consultation_bookings
+    ADD COLUMN IF NOT EXISTS home_address_encrypted TEXT;
+  ALTER TABLE consultation_bookings
+    ADD COLUMN IF NOT EXISTS home_city VARCHAR(80);
+  ALTER TABLE consultation_bookings
+    ADD COLUMN IF NOT EXISTS home_pincode CHAR(6);
+  ALTER TABLE consultation_bookings
+    ADD COLUMN IF NOT EXISTS client_notes VARCHAR(500);
+
+  -- support_cases payment link for paid Talk Anonymously passes
+  ALTER TABLE support_cases
+    ADD COLUMN IF NOT EXISTS payment_order_id UUID;
+
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint WHERE conname = 'fk_consultation_bookings_payment_order'
+  ) THEN
+    ALTER TABLE consultation_bookings
+      ADD CONSTRAINT fk_consultation_bookings_payment_order
+      FOREIGN KEY (payment_order_id) REFERENCES payment_orders(id) ON DELETE SET NULL;
+  END IF;
+
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint WHERE conname = 'fk_support_cases_payment_order'
+  ) THEN
+    ALTER TABLE support_cases
+      ADD CONSTRAINT fk_support_cases_payment_order
+      FOREIGN KEY (payment_order_id) REFERENCES payment_orders(id) ON DELETE SET NULL;
+  END IF;
+
+  -- Ensure existing consultation_bookings check constraints allow pending_payment & client service modes
+  ALTER TABLE consultation_bookings DROP CONSTRAINT IF EXISTS consultation_bookings_status_check;
+  ALTER TABLE consultation_bookings
+    ADD CONSTRAINT consultation_bookings_status_check
+    CHECK (status IN (
+      'pending_payment', 'requested', 'confirmed', 'completed',
+      'cancelled_by_seeker', 'cancelled_by_practitioner', 'no_show'
+    ));
+
+  ALTER TABLE consultation_bookings DROP CONSTRAINT IF EXISTS consultation_bookings_modality_check;
+  ALTER TABLE consultation_bookings
+    ADD CONSTRAINT consultation_bookings_modality_check
+    CHECK (modality IN ('online', 'offline', 'at_home', 'online_chat_audio', 'online_video', 'in_person'));
+
+  ALTER TABLE consultation_bookings DROP CONSTRAINT IF EXISTS consultation_bookings_fee_inr_check;
+  ALTER TABLE consultation_bookings
+    ADD CONSTRAINT consultation_bookings_fee_inr_check
+    CHECK (fee_inr BETWEEN 0 AND 45000);
+
+  -- Ensure talk_sessions session_kind allows talk_anonymously_paid
+  ALTER TABLE talk_sessions ALTER COLUMN session_kind TYPE VARCHAR(24);
+  ALTER TABLE talk_sessions DROP CONSTRAINT IF EXISTS talk_sessions_session_kind_check;
+  ALTER TABLE talk_sessions
+    ADD CONSTRAINT talk_sessions_session_kind_check
+    CHECK (session_kind IN ('free_talk_now', 'followup_paid', 'pro_bono', 'talk_anonymously_paid'));
+END $$;
 
 COMMIT;

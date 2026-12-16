@@ -172,7 +172,10 @@ function createTalkNowFakePool() {
       return c ? { rowCount: 1, rows: [{ ...c }] } : { rowCount: 0, rows: [] };
     }
 
-    if (sql.startsWith('SELECT id, seeker_alias, lang, risk_level, status FROM support_cases WHERE id = $1')) {
+    if (
+      sql.startsWith('SELECT id, seeker_alias, lang, risk_level, status FROM support_cases WHERE id = $1') ||
+      sql.startsWith('SELECT id, seeker_alias, lang, risk_level, status, payment_order_id FROM support_cases WHERE id = $1')
+    ) {
       const c = db.supportCases.find((x) => x.id === params[0]);
       return c ? { rowCount: 1, rows: [{ ...c }] } : { rowCount: 0, rows: [] };
     }
@@ -209,14 +212,16 @@ function createTalkNowFakePool() {
     }
 
     if (sql.startsWith('INSERT INTO talk_sessions')) {
+      const hasExtended = params.length >= 6;
       const s = {
         id: crypto.randomUUID(),
         case_id: params[0],
         responder_account_id: params[1],
         responder_role: 'listener',
-        channel: params[2],
-        wrap_at_sec: 480,
-        hard_close_at_sec: 600,
+        session_kind: hasExtended ? params[2] : 'free_talk_now',
+        channel: hasExtended ? params[3] : params[2],
+        wrap_at_sec: hasExtended ? params[4] : 480,
+        hard_close_at_sec: hasExtended ? params[5] : 600,
         started_at: now,
         ended_at: null,
         duration_sec: null,

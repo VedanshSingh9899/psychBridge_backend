@@ -15,6 +15,7 @@ import {
 } from '../professionals/middleware.js';
 import { isJtiRevoked, parseCookies, verifyScopedJwt } from '../professionals/tokens.js';
 import { httpError } from '../professionals/validators.js';
+import { createOtpDeliveryService } from '../../services/notifications/otpDelivery.service.js';
 import { createSeekersService } from './service.js';
 import {
   clearOAuthStateCookie,
@@ -138,7 +139,8 @@ export function createSeekerOAuthHandlers(deps = {}) {
   const pool = deps.pool || getPool();
   const kv = deps.kv || redisClient;
   const fetchImpl = deps.fetchImpl || globalThis.fetch;
-  const service = deps.service || createSeekersService({ pool, kv, config, fetchImpl });
+  const otpDelivery = deps.otpDelivery || createOtpDeliveryService(config, { fetchImpl });
+  const service = deps.service || createSeekersService({ pool, kv, config, fetchImpl, otpDelivery });
 
   const startHandler = asyncHandler(async (req, res) => {
     try {
@@ -222,12 +224,14 @@ export function createSeekersRouter(deps = {}) {
   const pool = deps.pool || getPool();
   const kv = deps.kv || redisClient;
   const fetchImpl = deps.fetchImpl || globalThis.fetch;
+  const otpDelivery = deps.otpDelivery || createOtpDeliveryService(config, { fetchImpl });
 
   const { service, startHandler, callbackHandler } = createSeekerOAuthHandlers({
     pool,
     kv,
     config,
     fetchImpl,
+    otpDelivery,
   });
 
   const router = Router();
@@ -236,8 +240,40 @@ export function createSeekersRouter(deps = {}) {
   const requireSeeker = createRequireSeeker({ kv, config });
   const csrfGuard = createSeekerCsrfGuard(config);
   const oauthLimiter = createScopedRateLimiter({ kv, bucket: 'seeker-oauth', max: 30, windowSec: 600, failClosed: true });
+  const otpLimiter = createScopedRateLimiter({ kv, bucket: 'seeker-phone-otp', max: 15, windowSec: 600, failClosed: true });
   const authLimiter = createScopedRateLimiter({ kv, bucket: 'seeker-auth', max: 30, windowSec: 600, failClosed: true });
   const writeLimiter = createScopedRateLimiter({ kv, bucket: 'seeker-write', max: 60, windowSec: 600, failClosed: false });
+
+  // ---- Simple Phone Number Login (User / Seeker ONLY) ----
+  router.post(
+    '/auth/phone/send-otp',
+    otpLimiter,
+    asyncHandler(async (req, res) => {
+      const data = await service.sendPhoneLoginOtp(req.body || {}, requestMeta(req));
+      return res.json({ success: true, data });
+    }),
+  );
+
+  router.post(
+    '/auth/phone/verify-otp',
+    authLimiter,
+    asyncHandler(async (req, res) => {
+      const result = await service.verifyPhoneLoginOtp(req.body || {}, requestMeta(req));
+      const csrfToken = setSeekerSessionCookies(res, result.tokens, config);
+      return res.json({
+        success: true,
+        data: {
+          user: result.user,
+          tokens: {
+            accessToken: result.tokens.accessToken,
+            refreshToken: result.tokens.refreshToken,
+          },
+          csrfToken,
+          isNewAccount: result.isNewAccount,
+        },
+      });
+    }),
+  );
 
   // ---- Google OAuth (User / Seeker ONLY) ----
   router.get('/auth/google/status', (_req, res) => {
@@ -322,6 +358,7 @@ export function createSeekersRouter(deps = {}) {
       error: {
         code: err?.code || (isServerErr ? 'INTERNAL_ERROR' : 'BAD_REQUEST'),
         message: isServerErr && config.NODE_ENV === 'production' ? 'An unexpected server error occurred.' : err.message,
+        ...(err?.attemptsRemaining !== undefined ? { attemptsRemaining: err.attemptsRemaining } : {}),
         ...(err?.retryAfterSec !== undefined ? { retryAfterSec: err.retryAfterSec } : {}),
       },
     });

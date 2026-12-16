@@ -10,6 +10,7 @@
     "start:all": "node src/start.js",
     "worker": "node src/worker/worker.js",
     "db:init": "node src/scripts/initDb.js",
+    "seed:demo": "node src/scripts/seedDemoPractitioners.js",
     "create-admin": "node src/scripts/createAdmin.js",
     "gmail:token": "node src/scripts/getGmailRefreshToken.js",
     "email:test": "node src/services/email/testmail.js",

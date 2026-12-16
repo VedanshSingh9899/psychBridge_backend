@@ -258,6 +258,17 @@ export function createAdminRouter(deps = {}) {
     }),
   );
 
+  router.patch(
+    '/registrations/:accountId/tier',
+    writeLimiter,
+    requireAdmin,
+    csrfGuard,
+    asyncHandler(async (req, res) => {
+      const data = await service.updatePractitionerTier(req.actor, req.params.accountId, req.body, requestMeta(req));
+      return res.json({ success: true, data });
+    }),
+  );
+
   router.get(
     '/documents/:docId/download',
     requireAdmin,

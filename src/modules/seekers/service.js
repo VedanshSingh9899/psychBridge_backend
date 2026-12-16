@@ -7,14 +7,24 @@
 import crypto from 'node:crypto';
 import env from '../../config/env.js';
 import {
+  generateNumericOtp,
   generateOpaqueToken,
+  hmacSha256Hex,
   maskEmail,
+  maskPhone,
+  resolveOtpSecret,
   sha256Hex,
   timingSafeEqualHex,
 } from '../../utils/crypto.js';
 import logger from '../../utils/logger.js';
+import { createOtpDeliveryService } from '../../services/notifications/otpDelivery.service.js';
 import { createRefreshTokenPair, revokeJti } from '../professionals/tokens.js';
-import { httpError, normalizeEmail } from '../professionals/validators.js';
+import {
+  httpError,
+  normalizeEmail,
+  normalizeIndianPhone,
+  validateOtpCode,
+} from '../professionals/validators.js';
 import { signSeekerAccessToken } from './tokens.js';
 
 const GOOGLE_AUTH_URL = 'https://accounts.google.com/o/oauth2/v2/auth';
@@ -92,10 +102,35 @@ export function sanitizeSeekerNextPath(raw) {
   ) {
     return '/seeker';
   }
-  if (!/^\/seeker(?:\/[a-zA-Z0-9_-]+)*$/.test(trimmed)) {
+  if (!/^\/(?:seeker|video-call)(?:\/[a-zA-Z0-9_-]+)*$/.test(trimmed)) {
     return '/seeker';
   }
   return trimmed;
+}
+
+/**
+ * Normalizes Indian 10-digit mobile numbers (+91) or standard international E.164 numbers.
+ */
+export function normalizeSeekerPhone(raw) {
+  const str = String(raw || '').trim();
+  if (!str) return null;
+  if (str.startsWith('+') && !str.startsWith('+91')) {
+    const compact = '+' + str.slice(1).replace(/\D/g, '');
+    return /^\+[1-9][0-9]{7,14}$/.test(compact) ? compact : null;
+  }
+  return normalizeIndianPhone(str);
+}
+
+function phoneOtpKey(phoneE164) {
+  return `pb:otp:seeker_phone_login:${sha256Hex(phoneE164)}`;
+}
+
+function phoneOtpCooldownKey(phoneE164) {
+  return `pb:otp:cd:seeker_phone_login:${sha256Hex(phoneE164)}`;
+}
+
+function phoneOtpHourlyKey(phoneE164) {
+  return `pb:rl:otp:seeker_phone:${sha256Hex(phoneE164)}`;
 }
 
 export function sanitizeDisplayAlias(raw, fallback = null) {
@@ -188,8 +223,14 @@ export function createSeekersService({
   kv,
   config = env,
   fetchImpl = globalThis.fetch,
+  otpDelivery = null,
 }) {
   const stateTtlSec = Math.max(60, Number(config.GOOGLE_STATE_TTL_SEC) || 600);
+  const otpTtlSec = Math.max(60, Number(config.OTP_EXPIRATION) || 600);
+  const otpMaxAttempts = Math.max(1, Number(config.OTP_MAX_ATTEMPTS) || 5);
+  const otpMaxSendsPerHour = Math.max(1, Number(config.OTP_MAX_SENDS_PER_HOUR) || 5);
+  const otpCooldownSec = Math.max(0, Number(config.OTP_RESEND_COOLDOWN_SEC) || 30);
+  const deliverySvc = otpDelivery || createOtpDeliveryService(config, { fetchImpl });
 
   async function writeAudit(db, {
     actorId = null,
@@ -639,8 +680,9 @@ export function createSeekersService({
         user: {
           accountId: account.id,
           role: 'seeker',
-          email: account.email,
+          email: account.email || null,
           maskedEmail: maskEmail(account.email),
+          maskedPhone: maskPhone(account.phone_e164),
           authProvider: account.auth_provider,
           status: account.status,
           displayAlias: profile.display_alias,
@@ -648,6 +690,7 @@ export function createSeekersService({
           genderPref: profile.gender_pref || null,
           remindersOptIn: Boolean(profile.reminders_opt_in),
           emailVerified: Boolean(account.email_verified_at),
+          phoneVerified: Boolean(account.phone_verified_at),
           lastLoginAt: account.last_login_at,
           createdAt: account.created_at,
         },
@@ -666,12 +709,470 @@ export function createSeekersService({
   }
 
   // --------------------------------------------------------------------------
+  // 2B. SIMPLE PHONE NUMBER LOGIN (OTP-BASED, SEEKER ROLE ONLY)
+  // --------------------------------------------------------------------------
+  async function sendPhoneLoginOtp({ phone, displayAlias } = {}, meta = {}) {
+    const phoneE164 = normalizeSeekerPhone(phone);
+    if (!phoneE164) {
+      throw httpError(
+        400,
+        'VALIDATION_ERROR',
+        'Enter a valid 10-digit Indian mobile number (or E.164 phone number starting with +).',
+      );
+    }
+
+    const existingRes = await pool.query(
+      `SELECT id, primary_role, status, phone_e164
+       FROM accounts
+       WHERE phone_e164 = $1
+       LIMIT 1`,
+      [phoneE164],
+    );
+    const existing = existingRes.rows[0] || null;
+
+    if (existing && existing.primary_role !== 'seeker') {
+      await writeAudit(pool, {
+        actorId: existing.id,
+        actorRole: existing.primary_role,
+        action: 'SEEKER_PHONE_ROLE_BLOCKED',
+        targetType: 'account',
+        targetId: existing.id,
+        reason: 'Non-seeker account attempted client phone login',
+        metadata: { blockedRole: existing.primary_role },
+        meta,
+      });
+      throw httpError(
+        403,
+        'PHONE_ROLE_NOT_ALLOWED',
+        'Client phone login is only available for regular users (seekers). Practitioners must sign in via Practitioner Login.',
+      );
+    }
+
+    if (existing && ['suspended', 'deactivated'].includes(existing.status)) {
+      throw httpError(403, 'ACCOUNT_INACTIVE', `This user account is ${existing.status}.`);
+    }
+
+    const targetHash = sha256Hex(phoneE164);
+    const kvReady = Boolean(kv && kv.isOpen !== false);
+    const cdKey = phoneOtpCooldownKey(phoneE164);
+    const hourKey = phoneOtpHourlyKey(phoneE164);
+
+    if (kvReady) {
+      if (otpCooldownSec > 0 && (await kv.get(cdKey))) {
+        throw httpError(429, 'OTP_COOLDOWN', `Please wait ${otpCooldownSec} seconds before requesting another OTP.`, {
+          retryAfterSec: otpCooldownSec,
+        });
+      }
+      const sentCount = await kv.incr(hourKey);
+      if (sentCount === 1) await kv.expire(hourKey, 3600);
+      if (sentCount > otpMaxSendsPerHour) {
+        throw httpError(429, 'OTP_HOURLY_LIMIT', 'Maximum OTP requests reached for this number. Try again in an hour.');
+      }
+    } else {
+      const recent = await pool.query(
+        `SELECT COUNT(*)::int AS hour_count, MAX(created_at) AS last_sent_at
+         FROM otp_verifications
+         WHERE target_sha256 = $1
+           AND created_at > now() - interval '1 hour'`,
+        [targetHash],
+      );
+      const row = recent.rows[0] || { hour_count: 0, last_sent_at: null };
+      if (
+        otpCooldownSec > 0 &&
+        row.last_sent_at &&
+        Date.now() - new Date(row.last_sent_at).getTime() < otpCooldownSec * 1000
+      ) {
+        throw httpError(429, 'OTP_COOLDOWN', `Please wait ${otpCooldownSec} seconds before requesting another OTP.`, {
+          retryAfterSec: otpCooldownSec,
+        });
+      }
+      if (Number(row.hour_count) >= otpMaxSendsPerHour) {
+        throw httpError(429, 'OTP_HOURLY_LIMIT', 'Maximum OTP requests reached for this number. Try again in an hour.');
+      }
+    }
+
+    const otp = generateNumericOtp(6);
+    const secret = resolveOtpSecret(config);
+    const hmac = hmacSha256Hex(`seeker_phone_login:${phoneE164}:${otp}`, secret);
+    const expiresAtDate = new Date(Date.now() + otpTtlSec * 1000);
+    const expiresAt = expiresAtDate.getTime();
+
+    const delivery = await deliverySvc.sendOtp({
+      channel: 'phone',
+      target: phoneE164,
+      otp,
+      purpose: 'login',
+      recipientName: displayAlias ? sanitizeDisplayAlias(displayAlias) : 'Client',
+      ttlSec: otpTtlSec,
+    });
+
+    await pool.query(
+      `UPDATE otp_verifications
+       SET status = 'superseded'
+       WHERE target_sha256 = $1 AND purpose = 'login' AND channel = 'phone' AND status = 'pending'`,
+      [targetHash],
+    );
+    await pool.query(
+      `INSERT INTO otp_verifications (
+         account_id, channel, purpose, target_sha256, target_masked,
+         otp_hmac, verify_token_sha256, max_attempts, status,
+         delivery_mode, delivery_provider, ip_hash, expires_at
+       )
+       VALUES ($1, 'phone', 'login', $2, $3, $4, NULL, $5, 'pending', $6, $7, $8, $9)`,
+      [
+        existing?.id || null,
+        targetHash,
+        delivery.maskedTarget,
+        hmac,
+        otpMaxAttempts,
+        delivery.mode === 'live' ? 'live' : 'dev_console',
+        delivery.provider || null,
+        meta.ipHash || null,
+        expiresAtDate,
+      ],
+    );
+
+    if (kvReady) {
+      const key = phoneOtpKey(phoneE164);
+      await kv.hSet(key, {
+        hmac,
+        attempts: '0',
+        expiresAt: String(expiresAt),
+        phone: phoneE164,
+      });
+      await kv.expire(key, otpTtlSec);
+      if (otpCooldownSec > 0) {
+        await kv.set(cdKey, '1', { EX: otpCooldownSec });
+      }
+    }
+
+    return {
+      channel: 'phone',
+      maskedPhone: delivery.maskedTarget,
+      maskedTarget: delivery.maskedTarget,
+      expiresInSec: otpTtlSec,
+      resendAfterSec: otpCooldownSec,
+      deliveryMode: delivery.mode,
+      provider: delivery.provider,
+      isExistingUser: Boolean(existing),
+      ...(delivery.note ? { note: delivery.note } : {}),
+      ...(delivery.devOtp ? { devOtp: delivery.devOtp } : {}),
+    };
+  }
+
+  async function verifyPhoneLoginOtp({ phone, code, otp, displayAlias, deviceUuid } = {}, meta = {}) {
+    const phoneE164 = normalizeSeekerPhone(phone);
+    if (!phoneE164) {
+      throw httpError(
+        400,
+        'VALIDATION_ERROR',
+        'Enter a valid 10-digit Indian mobile number (or E.164 phone number starting with +).',
+      );
+    }
+    const cleanCode = validateOtpCode(code ?? otp);
+    const targetHash = sha256Hex(phoneE164);
+    const key = phoneOtpKey(phoneE164);
+    const kvReady = Boolean(kv && kv.isOpen !== false);
+    const secret = resolveOtpSecret(config);
+    const expectedHmac = hmacSha256Hex(`seeker_phone_login:${phoneE164}:${cleanCode}`, secret);
+
+    let verifiedViaKv = false;
+    if (kvReady) {
+      const cached = await kv.hGetAll(key);
+      if (cached && cached.hmac) {
+        if (!cached.expiresAt || Date.now() > Number(cached.expiresAt)) {
+          await kv.del(key);
+          await pool.query(
+            `UPDATE otp_verifications SET status = 'expired'
+             WHERE target_sha256 = $1 AND purpose = 'login' AND channel = 'phone' AND status = 'pending'`,
+            [targetHash],
+          );
+          throw httpError(410, 'OTP_EXPIRED', 'OTP has expired. Request a new 6-digit code.');
+        }
+        const curAttempts = Number(cached.attempts || '0');
+        if (curAttempts >= otpMaxAttempts) {
+          await kv.del(key);
+          await pool.query(
+            `UPDATE otp_verifications SET status = 'locked'
+             WHERE target_sha256 = $1 AND purpose = 'login' AND channel = 'phone' AND status = 'pending'`,
+            [targetHash],
+          );
+          throw httpError(429, 'OTP_MAX_ATTEMPTS', 'Too many incorrect attempts. Request a new 6-digit code.');
+        }
+        if (!timingSafeEqualHex(cached.hmac, expectedHmac)) {
+          const nextAttempts = curAttempts + 1;
+          const locked = nextAttempts >= otpMaxAttempts;
+          const dbRow = await pool.query(
+            `SELECT id FROM otp_verifications
+             WHERE target_sha256 = $1 AND purpose = 'login' AND channel = 'phone' AND status = 'pending'
+             ORDER BY created_at DESC LIMIT 1`,
+            [targetHash],
+          );
+          if (dbRow.rowCount > 0) {
+            await pool.query(
+              `UPDATE otp_verifications
+               SET attempts = attempts + 1,
+                   status = CASE WHEN attempts + 1 >= max_attempts THEN 'locked' ELSE 'pending' END
+               WHERE id = $1
+               RETURNING attempts, max_attempts, status`,
+              [dbRow.rows[0].id],
+            );
+          }
+          if (locked) {
+            await kv.del(key);
+            throw httpError(429, 'OTP_MAX_ATTEMPTS', 'Too many incorrect attempts. Request a new 6-digit code.');
+          }
+          await kv.hSet(key, { attempts: String(nextAttempts) });
+          throw httpError(401, 'INVALID_OTP', 'Incorrect OTP code.', {
+            attemptsRemaining: otpMaxAttempts - nextAttempts,
+          });
+        }
+
+        await kv.del(key);
+        const dbRow = await pool.query(
+          `SELECT id FROM otp_verifications
+           WHERE target_sha256 = $1 AND purpose = 'login' AND channel = 'phone' AND status = 'pending'
+           ORDER BY created_at DESC LIMIT 1`,
+          [targetHash],
+        );
+        if (dbRow.rowCount > 0) {
+          await pool.query(
+            `UPDATE otp_verifications SET status = 'verified', verified_at = now() WHERE id = $1`,
+            [dbRow.rows[0].id],
+          );
+        }
+        verifiedViaKv = true;
+      }
+    }
+
+    if (!verifiedViaKv) {
+      const dbRes = await pool.query(
+        `SELECT id, otp_hmac, attempts, max_attempts, status, expires_at
+         FROM otp_verifications
+         WHERE target_sha256 = $1 AND purpose = 'login' AND channel = 'phone' AND status = 'pending'
+         ORDER BY created_at DESC
+         LIMIT 1`,
+        [targetHash],
+      );
+      if (dbRes.rowCount === 0) {
+        if (kvReady) await kv.del(key);
+        throw httpError(404, 'OTP_NOT_FOUND', 'No active OTP found. Request a new 6-digit code.');
+      }
+      const row = dbRes.rows[0];
+      if (new Date(row.expires_at).getTime() <= Date.now()) {
+        await pool.query(`UPDATE otp_verifications SET status = 'expired' WHERE id = $1`, [row.id]);
+        if (kvReady) await kv.del(key);
+        throw httpError(410, 'OTP_EXPIRED', 'OTP has expired. Request a new 6-digit code.');
+      }
+      const maxAtt = Number(row.max_attempts || otpMaxAttempts);
+      const currentAttempts = Number(row.attempts || 0);
+      if (currentAttempts >= maxAtt) {
+        await pool.query(`UPDATE otp_verifications SET status = 'locked' WHERE id = $1`, [row.id]);
+        if (kvReady) await kv.del(key);
+        throw httpError(429, 'OTP_MAX_ATTEMPTS', 'Too many incorrect attempts. Request a new 6-digit code.');
+      }
+      if (!timingSafeEqualHex(row.otp_hmac, expectedHmac)) {
+        const upd = await pool.query(
+          `UPDATE otp_verifications
+           SET attempts = attempts + 1,
+               status = CASE WHEN attempts + 1 >= max_attempts THEN 'locked' ELSE 'pending' END
+           WHERE id = $1
+           RETURNING attempts, max_attempts, status`,
+          [row.id],
+        );
+        const nextAttempts = Number(upd.rows[0]?.attempts ?? currentAttempts + 1);
+        const locked = upd.rows[0]?.status === 'locked' || nextAttempts >= maxAtt;
+        if (locked) {
+          if (kvReady) await kv.del(key);
+          throw httpError(429, 'OTP_MAX_ATTEMPTS', 'Too many incorrect attempts. Request a new 6-digit code.');
+        }
+        throw httpError(401, 'INVALID_OTP', 'Incorrect OTP code.', {
+          attemptsRemaining: maxAtt - nextAttempts,
+        });
+      }
+      await pool.query(
+        `UPDATE otp_verifications SET status = 'verified', verified_at = now() WHERE id = $1`,
+        [row.id],
+      );
+      if (kvReady) await kv.del(key);
+    }
+
+    const cleanDevice = typeof deviceUuid === 'string' ? deviceUuid.trim().slice(0, 128) : '';
+    const deviceHash = cleanDevice ? sha256Hex(cleanDevice) : null;
+
+    const client = await pool.connect();
+    let committed = false;
+    try {
+      await client.query('BEGIN');
+
+      const existingRes = await client.query(
+        `SELECT id, primary_role, email, phone_e164, auth_provider, status, email_verified_at, phone_verified_at, created_at
+         FROM accounts
+         WHERE phone_e164 = $1
+         FOR UPDATE`,
+        [phoneE164],
+      );
+
+      let account;
+      let profile;
+      let isNewAccount = false;
+
+      if (existingRes.rowCount > 0) {
+        const existing = existingRes.rows[0];
+        if (existing.primary_role !== 'seeker') {
+          await writeAudit(client, {
+            actorId: existing.id,
+            actorRole: existing.primary_role,
+            action: 'SEEKER_PHONE_ROLE_BLOCKED',
+            targetType: 'account',
+            targetId: existing.id,
+            reason: 'Non-seeker account attempted client phone OTP verification',
+            metadata: { blockedRole: existing.primary_role },
+            meta,
+          });
+          await client.query('COMMIT');
+          committed = true;
+          throw httpError(
+            403,
+            'PHONE_ROLE_NOT_ALLOWED',
+            'Client phone login is only available for regular users (seekers).',
+          );
+        }
+        if (['suspended', 'deactivated'].includes(existing.status)) {
+          throw httpError(403, 'ACCOUNT_INACTIVE', `This user account is ${existing.status}.`);
+        }
+
+        const updRes = await client.query(
+          `UPDATE accounts
+           SET phone_verified_at = COALESCE(phone_verified_at, now()),
+               status = CASE WHEN status IN ('pending', 'provisional') THEN 'active' ELSE status END,
+               last_login_at = now()
+           WHERE id = $1
+           RETURNING id, primary_role, email, phone_e164, auth_provider, status, email_verified_at, phone_verified_at, last_login_at, created_at`,
+          [existing.id],
+        );
+        account = updRes.rows[0];
+
+        const fallbackAlias = sanitizeDisplayAlias(displayAlias);
+        await client.query(
+          `INSERT INTO seeker_profiles (account_id, display_alias)
+           VALUES ($1, $2)
+           ON CONFLICT (account_id) DO NOTHING`,
+          [account.id, fallbackAlias],
+        );
+        const profRes = await client.query(
+          `SELECT display_alias, preferred_languages, gender_pref, reminders_opt_in
+           FROM seeker_profiles
+           WHERE account_id = $1`,
+          [account.id],
+        );
+        profile = profRes.rows[0] || {
+          display_alias: fallbackAlias,
+          preferred_languages: ['hi', 'en'],
+          gender_pref: null,
+          reminders_opt_in: false,
+        };
+      } else {
+        isNewAccount = true;
+        const insRes = await client.query(
+          `INSERT INTO accounts (primary_role, phone_e164, auth_provider, phone_verified_at, status, last_login_at)
+           VALUES ('seeker', $1, 'otp_only', now(), 'active', now())
+           RETURNING id, primary_role, email, phone_e164, auth_provider, status, email_verified_at, phone_verified_at, last_login_at, created_at`,
+          [phoneE164],
+        );
+        account = insRes.rows[0];
+
+        const initialAlias = sanitizeDisplayAlias(displayAlias);
+        const profIns = await client.query(
+          `INSERT INTO seeker_profiles (account_id, display_alias)
+           VALUES ($1, $2)
+           RETURNING display_alias, preferred_languages, gender_pref, reminders_opt_in`,
+          [account.id, initialAlias],
+        );
+        profile = profIns.rows[0];
+      }
+
+      if (deviceHash) {
+        const devRes = await client.query(
+          `UPDATE seeker_devices
+           SET claimed_account_id = $2
+           WHERE device_fingerprint_sha256 = $1
+             AND (claimed_account_id IS NULL OR claimed_account_id = $2)
+           RETURNING id`,
+          [deviceHash, account.id],
+        );
+        const claimedDeviceId = devRes.rows[0]?.id || null;
+        if (claimedDeviceId) {
+          await client.query(
+            `UPDATE support_cases
+             SET seeker_account_id = $2
+             WHERE seeker_device_id = $1 AND seeker_account_id IS NULL`,
+            [claimedDeviceId, account.id],
+          );
+        }
+      }
+
+      const tokens = await createSeekerAuthSession(client, {
+        accountId: account.id,
+        email: account.email || null,
+        meta,
+      });
+
+      await writeAudit(client, {
+        actorId: account.id,
+        actorRole: 'seeker',
+        action: isNewAccount ? 'SEEKER_PHONE_SIGNUP' : 'SEEKER_PHONE_LOGIN',
+        targetType: 'account',
+        targetId: account.id,
+        metadata: {
+          channel: 'phone',
+          isNewAccount,
+          deviceClaimed: Boolean(deviceHash),
+        },
+        meta,
+      });
+
+      await client.query('COMMIT');
+      committed = true;
+
+      return {
+        user: {
+          accountId: account.id,
+          role: 'seeker',
+          email: account.email || null,
+          maskedEmail: maskEmail(account.email),
+          maskedPhone: maskPhone(account.phone_e164),
+          authProvider: account.auth_provider,
+          status: account.status,
+          displayAlias: profile.display_alias,
+          preferredLanguages: profile.preferred_languages || ['hi', 'en'],
+          genderPref: profile.gender_pref || null,
+          remindersOptIn: Boolean(profile.reminders_opt_in),
+          emailVerified: Boolean(account.email_verified_at),
+          phoneVerified: Boolean(account.phone_verified_at),
+          lastLoginAt: account.last_login_at,
+          createdAt: account.created_at,
+        },
+        tokens,
+        isNewAccount,
+      };
+    } catch (err) {
+      if (!committed) {
+        await client.query('ROLLBACK').catch(() => {});
+      }
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  // --------------------------------------------------------------------------
   // 3. AUTHENTICATED SEEKER PROFILE, UPDATE, REFRESH & LOGOUT
   // --------------------------------------------------------------------------
   async function getMe(accountId) {
     const res = await pool.query(
       `SELECT a.id, a.primary_role, a.email, a.auth_provider, a.status,
-              a.email_verified_at, a.last_login_at, a.created_at,
+              a.phone_e164, a.phone_verified_at, a.email_verified_at, a.last_login_at, a.created_at,
               p.display_alias, p.preferred_languages, p.gender_pref, p.reminders_opt_in
        FROM accounts a
        LEFT JOIN seeker_profiles p ON p.account_id = a.id
@@ -700,8 +1201,9 @@ export function createSeekersService({
     return {
       accountId: r.id,
       role: 'seeker',
-      email: r.email,
+      email: r.email || null,
       maskedEmail: maskEmail(r.email),
+      maskedPhone: maskPhone(r.phone_e164),
       authProvider: r.auth_provider,
       status: r.status,
       displayAlias: r.display_alias || 'QuietPine',
@@ -709,6 +1211,7 @@ export function createSeekersService({
       genderPref: r.gender_pref || null,
       remindersOptIn: Boolean(r.reminders_opt_in),
       emailVerified: Boolean(r.email_verified_at),
+      phoneVerified: Boolean(r.phone_verified_at),
       lastLoginAt: r.last_login_at,
       createdAt: r.created_at,
       recentSessions: (sessionsRes.rows || []).map((row) => ({
@@ -907,6 +1410,8 @@ export function createSeekersService({
     getGoogleStatus,
     startGoogleOAuth,
     handleGoogleCallback,
+    sendPhoneLoginOtp,
+    verifyPhoneLoginOtp,
     getMe,
     updateProfile,
     refreshSession,
