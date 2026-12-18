@@ -22,3 +22,12 @@ src/storage/
 npm-debug.log*
 .DS_Store
 Thumbs.db
+
+# AI agent rules & local agent metadata (never push to remote)
+.agents/
+AGENTS.md
+.claude/
+CLAUDE.md
+.cursor/
+.gemini/
+.windsurf/
