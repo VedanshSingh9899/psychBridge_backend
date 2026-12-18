@@ -11,6 +11,8 @@ import auth from './routes/auth.routes.js';
 import avatarRoutes from './routes/avatar.routes.js';
 import { createProfessionalsRouter } from './modules/professionals/routes.js';
 import { createAdminRouter } from './modules/admin/routes.js';
+import { createOAuthRouter } from './modules/oauth/routes.js';
+import { getGoogleProviderReadiness } from './modules/oauth/config.js';
 import { createSeekersRouter } from './modules/seekers/routes.js';
 import { createTalkNowRouter } from './modules/talkNow/routes.js';
 import { createBookingsRouter } from './modules/bookings/routes.js';
@@ -58,6 +60,7 @@ app.use(`${API_PREFIX}/avatars`, avatarRoutes);
 app.use(`${API_PREFIX}/auth`, auth);
 app.use(`${API_PREFIX}/api/v1/professionals`, createProfessionalsRouter());
 app.use(`${API_PREFIX}/api/v1/admin`, createAdminRouter());
+app.use(`${API_PREFIX}/api/v1/oauth`, createOAuthRouter());
 app.use(`${API_PREFIX}/api/v1/seekers`, createSeekersRouter());
 app.use(`${API_PREFIX}/api/v1/bookings`, createBookingsRouter());
 app.use(`${API_PREFIX}/api/v1/payments`, createPaymentsRouter());
@@ -250,6 +253,12 @@ async function startServer() {
       logger.info(`Server running at http://${HOST}:${PORT}`);
       logger.info(`[app] health at http://${HOST}:${PORT}${API_PREFIX}/health`);
       logger.info(`[app] worker socket target ${env.WORKER_SOCKET_HOST}:${env.WORKER_SOCKET_PORT}`);
+      const oauth = getGoogleProviderReadiness(env);
+      if (oauth.configured) {
+        logger.info(`[oauth:google] LIVE — start=${API_PREFIX}${oauth.startPath} callback=${oauth.callbackUri}`);
+      } else {
+        logger.info(`[oauth:google] awaiting GOOGLE_CLIENT_ID & GOOGLE_CLIENT_SECRET — callback=${oauth.callbackUri}`);
+      }
     });
 
     // Track server for graceful shutdown

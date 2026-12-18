@@ -1,14 +1,12 @@
 // backend/src/modules/seekers/service.js
-// Hardened One-Click Google OAuth 2.0 (PKCE + OIDC nonce + double-bound CSRF state)
-// STRICTLY FOR REGULAR USERS ('seeker' role ONLY).
-// Admins (super_admin, clinical_reviewer, coordinator), Practitioners, and Listeners
-// are explicitly blocked at both the initiation and callback layers and audited.
+// Regular user ('seeker' role ONLY) phone-OTP login, profile management, and session lifecycle.
+// OAuth orchestration lives in the dedicated `src/modules/oauth/` module and is delegated here
+// for backward compatibility.
 
 import crypto from 'node:crypto';
 import env from '../../config/env.js';
 import {
   generateNumericOtp,
-  generateOpaqueToken,
   hmacSha256Hex,
   maskEmail,
   maskPhone,
@@ -16,21 +14,29 @@ import {
   sha256Hex,
   timingSafeEqualHex,
 } from '../../utils/crypto.js';
-import logger from '../../utils/logger.js';
 import { createOtpDeliveryService } from '../../services/notifications/otpDelivery.service.js';
 import { createRefreshTokenPair, revokeJti } from '../professionals/tokens.js';
 import {
   httpError,
-  normalizeEmail,
   normalizeIndianPhone,
   validateOtpCode,
 } from '../professionals/validators.js';
+import {
+  assertSeekerOnlyRoleParam,
+  isGoogleOAuthConfigured,
+  resolveGoogleRedirectUri,
+  sanitizeOAuthNextPath as sanitizeSeekerNextPath,
+} from '../oauth/config.js';
+import { createOAuthService } from '../oauth/service.js';
 import { signSeekerAccessToken } from './tokens.js';
 
-const GOOGLE_AUTH_URL = 'https://accounts.google.com/o/oauth2/v2/auth';
-const GOOGLE_TOKEN_URL = 'https://oauth2.googleapis.com/token';
-const GOOGLE_USERINFO_URL = 'https://openidconnect.googleapis.com/v1/userinfo';
-const ALLOWED_GOOGLE_ISSUERS = new Set(['https://accounts.google.com', 'accounts.google.com']);
+export {
+  assertSeekerOnlyRoleParam,
+  isGoogleOAuthConfigured,
+  resolveGoogleRedirectUri,
+  sanitizeSeekerNextPath,
+};
+
 const ALLOWED_GENDERS = new Set(['any', 'female', 'male', 'nonbinary']);
 const ALLOWED_LANGS = new Set(['hi', 'en']);
 
@@ -46,66 +52,6 @@ function randomSeekerAlias() {
   const noun = ALIAS_NOUN[crypto.randomInt(0, ALIAS_NOUN.length)];
   const suffix = crypto.randomInt(10, 99);
   return `${adj}${noun}${suffix}`;
-}
-
-export function isGoogleOAuthConfigured(config = env) {
-  return Boolean(
-    String(config.GOOGLE_CLIENT_ID || '').trim() &&
-    String(config.GOOGLE_CLIENT_SECRET || '').trim(),
-  );
-}
-
-export function resolveGoogleRedirectUri(config = env) {
-  const explicit = String(config.GOOGLE_REDIRECT_URI || '').trim();
-  if (explicit) return explicit;
-  const apiBase = String(
-    config.API_PUBLIC_URL || `http://${config.HOST === '0.0.0.0' ? 'localhost' : config.HOST || 'localhost'}:${config.PORT || 3000}`,
-  ).replace(/\/+$/, '');
-  const apiPrefix = String(config.API_PREFIX || '');
-  return `${apiBase}${apiPrefix}/api/v1/seekers/auth/google/callback`;
-}
-
-/**
- * Enforces user-only OAuth: rejects any explicit attempt to initiate OAuth for
- * admin, practitioner, professional, listener, or coordinator roles.
- */
-export function assertSeekerOnlyRoleParam(rawRole) {
-  if (rawRole === undefined || rawRole === null || String(rawRole).trim() === '') {
-    return 'seeker';
-  }
-  const normalized = String(rawRole).trim().toLowerCase();
-  if (normalized === 'seeker' || normalized === 'user') {
-    return 'seeker';
-  }
-  throw httpError(
-    403,
-    'OAUTH_ROLE_NOT_ALLOWED',
-    'Google one-click sign-in is only available for regular users (seekers), not admins or professionals.',
-  );
-}
-
-/**
- * Strict Open Redirect guard: only relative seeker paths are permitted.
- */
-export function sanitizeSeekerNextPath(raw) {
-  if (!raw || typeof raw !== 'string') return '/seeker';
-  const trimmed = raw.trim();
-  if (trimmed === '/') return '/seeker';
-  if (
-    !trimmed.startsWith('/') ||
-    trimmed.startsWith('//') ||
-    trimmed.includes('\\') ||
-    trimmed.includes('@') ||
-    trimmed.includes('?') ||
-    trimmed.includes('#') ||
-    /[\x00-\x1f\s]/.test(trimmed)
-  ) {
-    return '/seeker';
-  }
-  if (!/^\/(?:seeker|video-call)(?:\/[a-zA-Z0-9_-]+)*$/.test(trimmed)) {
-    return '/seeker';
-  }
-  return trimmed;
 }
 
 /**
@@ -146,78 +92,6 @@ export function sanitizeDisplayAlias(raw, fallback = null) {
   return randomSeekerAlias();
 }
 
-function deriveInitialAlias(googleProfile) {
-  const candidates = [
-    googleProfile?.given_name,
-    typeof googleProfile?.name === 'string' ? googleProfile.name.trim().split(/\s+/)[0] : null,
-    typeof googleProfile?.email === 'string'
-      ? googleProfile.email.split('@')[0].replace(/[^a-zA-Z0-9 _-]/g, '')
-      : null,
-  ];
-  for (const c of candidates) {
-    if (typeof c === 'string') {
-      const cleaned = c
-        .replace(/[\x00-\x1f\x7f<>'"`&]/g, '')
-        .replace(/\s+/g, ' ')
-        .trim()
-        .slice(0, 32);
-      if (cleaned.length >= 2) return cleaned;
-    }
-  }
-  return randomSeekerAlias();
-}
-
-function createPkcePair() {
-  const codeVerifier = generateOpaqueToken(32); // 43 chars base64url (RFC 7636)
-  const codeChallenge = crypto.createHash('sha256').update(codeVerifier).digest('base64url');
-  return { codeVerifier, codeChallenge };
-}
-
-function oauthStateKey(state) {
-  return `pb:oauth:google:state:${sha256Hex(String(state))}`;
-}
-
-function decodeJwtPayload(jwtToken) {
-  if (typeof jwtToken !== 'string') return null;
-  const parts = jwtToken.split('.');
-  if (parts.length !== 3) return null;
-  try {
-    return JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
-  } catch {
-    return null;
-  }
-}
-
-function verifyGoogleIdTokenClaims(idToken, { clientId, expectedNonce }) {
-  const claims = decodeJwtPayload(idToken);
-  if (!claims || typeof claims !== 'object') {
-    throw httpError(401, 'OAUTH_INVALID_ID_TOKEN', 'Invalid Google identity token.');
-  }
-  if (!ALLOWED_GOOGLE_ISSUERS.has(claims.iss)) {
-    throw httpError(401, 'OAUTH_INVALID_ID_TOKEN', 'Untrusted Google identity token issuer.');
-  }
-  const audMatches = Array.isArray(claims.aud)
-    ? claims.aud.includes(clientId)
-    : claims.aud === clientId;
-  if (!audMatches) {
-    throw httpError(401, 'OAUTH_INVALID_ID_TOKEN', 'Google identity token audience mismatch.');
-  }
-  const nowSec = Math.floor(Date.now() / 1000);
-  if (typeof claims.exp !== 'number' || claims.exp + 60 < nowSec) {
-    throw httpError(401, 'OAUTH_INVALID_ID_TOKEN', 'Google identity token has expired.');
-  }
-  if (!claims.sub || typeof claims.sub !== 'string') {
-    throw httpError(401, 'OAUTH_INVALID_ID_TOKEN', 'Google identity token is missing subject.');
-  }
-  if (expectedNonce) {
-    const actualNonce = typeof claims.nonce === 'string' ? claims.nonce : '';
-    if (!actualNonce || !timingSafeEqualHex(sha256Hex(actualNonce), sha256Hex(expectedNonce))) {
-      throw httpError(401, 'OAUTH_NONCE_MISMATCH', 'Google sign-in nonce mismatch.');
-    }
-  }
-  return claims;
-}
-
 export function createSeekersService({
   pool,
   kv,
@@ -225,12 +99,12 @@ export function createSeekersService({
   fetchImpl = globalThis.fetch,
   otpDelivery = null,
 }) {
-  const stateTtlSec = Math.max(60, Number(config.GOOGLE_STATE_TTL_SEC) || 600);
   const otpTtlSec = Math.max(60, Number(config.OTP_EXPIRATION) || 600);
   const otpMaxAttempts = Math.max(1, Number(config.OTP_MAX_ATTEMPTS) || 5);
   const otpMaxSendsPerHour = Math.max(1, Number(config.OTP_MAX_SENDS_PER_HOUR) || 5);
   const otpCooldownSec = Math.max(0, Number(config.OTP_RESEND_COOLDOWN_SEC) || 30);
   const deliverySvc = otpDelivery || createOtpDeliveryService(config, { fetchImpl });
+  const oauthService = createOAuthService({ pool, kv, config, fetchImpl });
 
   async function writeAudit(db, {
     actorId = null,
@@ -268,445 +142,10 @@ export function createSeekersService({
     };
   }
 
-  function getGoogleStatus() {
-    const configured = isGoogleOAuthConfigured(config);
-    return {
-      provider: 'google',
-      configured,
-      enabled: configured,
-      allowedRole: 'seeker',
-      excludedRoles: ['practitioner', 'listener', 'coordinator', 'clinical_reviewer', 'super_admin'],
-    };
-  }
-
-  // --------------------------------------------------------------------------
-  // 1. START ONE-CLICK GOOGLE OAUTH (PKCE + DOUBLE-BOUND STATE)
-  // --------------------------------------------------------------------------
-  async function startGoogleOAuth({ role, next, deviceUuid } = {}, meta = {}) {
-    // Hard-block any attempt to request OAuth for admin/practitioner/listener
-    assertSeekerOnlyRoleParam(role);
-
-    if (!isGoogleOAuthConfigured(config)) {
-      throw httpError(
-        501,
-        'GOOGLE_NOT_CONFIGURED',
-        'Google sign-in is not configured yet. Set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET.',
-      );
-    }
-
-    if (!kv || kv.isOpen === false) {
-      throw httpError(
-        503,
-        'SERVICE_UNAVAILABLE',
-        'Session store is temporarily unavailable. Please try again shortly.',
-      );
-    }
-
-    const state = generateOpaqueToken(32);
-    const stateCookieNonce = generateOpaqueToken(32);
-    const nonce = generateOpaqueToken(24);
-    const { codeVerifier, codeChallenge } = createPkcePair();
-    const nextPath = sanitizeSeekerNextPath(next);
-    const cleanDevice = typeof deviceUuid === 'string' ? deviceUuid.trim().slice(0, 128) : '';
-    const deviceHash = cleanDevice ? sha256Hex(cleanDevice) : null;
-
-    const payload = {
-      role: 'seeker',
-      stateCookieHash: sha256Hex(stateCookieNonce),
-      codeVerifier,
-      nonce,
-      nextPath,
-      deviceHash,
-      ipHash: meta.ipHash || null,
-      createdAt: Date.now(),
-    };
-
-    await kv.set(oauthStateKey(state), JSON.stringify(payload), { EX: stateTtlSec });
-
-    const params = new URLSearchParams({
-      client_id: String(config.GOOGLE_CLIENT_ID).trim(),
-      redirect_uri: resolveGoogleRedirectUri(config),
-      response_type: 'code',
-      scope: String(config.GOOGLE_AUTH_SCOPES || 'openid email profile').trim(),
-      state,
-      nonce,
-      code_challenge: codeChallenge,
-      code_challenge_method: 'S256',
-      prompt: String(config.GOOGLE_AUTH_PROMPT || 'select_account').trim(),
-    });
-
-    return {
-      authUrl: `${GOOGLE_AUTH_URL}?${params.toString()}`,
-      stateCookieNonce,
-      nextPath,
-    };
-  }
-
-  // --------------------------------------------------------------------------
-  // 2. GOOGLE CALLBACK — EXCHANGE CODE, ENFORCE SEEKER-ONLY, ISSUE SESSION
-  // --------------------------------------------------------------------------
-  async function exchangeCodeWithGoogle({ code, codeVerifier, expectedNonce }) {
-    const clientId = String(config.GOOGLE_CLIENT_ID).trim();
-    const clientSecret = String(config.GOOGLE_CLIENT_SECRET).trim();
-    const redirectUri = resolveGoogleRedirectUri(config);
-
-    const form = new URLSearchParams({
-      code,
-      client_id: clientId,
-      client_secret: clientSecret,
-      redirect_uri: redirectUri,
-      grant_type: 'authorization_code',
-      code_verifier: codeVerifier,
-    });
-
-    let tokenRes;
-    try {
-      tokenRes = await fetchImpl(GOOGLE_TOKEN_URL, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/x-www-form-urlencoded',
-          Accept: 'application/json',
-        },
-        body: form.toString(),
-        signal: AbortSignal.timeout(10_000),
-      });
-    } catch (err) {
-      logger.error(`[seeker-oauth] Google token exchange network error: ${err.message}`);
-      throw httpError(502, 'OAUTH_TOKEN_EXCHANGE_FAILED', 'Unable to reach Google authentication service.');
-    }
-
-    const tokenBody = await tokenRes.json().catch(() => ({}));
-    if (!tokenRes.ok || !tokenBody?.access_token) {
-      const errCode = tokenBody?.error || `http_${tokenRes.status}`;
-      logger.warn(`[seeker-oauth] Google token exchange failed [status=${tokenRes.status}]: ${errCode}`);
-      throw httpError(502, 'OAUTH_TOKEN_EXCHANGE_FAILED', 'Google sign-in could not be completed. Please try again.');
-    }
-
-    let idTokenClaims = null;
-    if (tokenBody.id_token) {
-      idTokenClaims = verifyGoogleIdTokenClaims(tokenBody.id_token, {
-        clientId,
-        expectedNonce,
-      });
-    }
-
-    let userinfoRes;
-    try {
-      userinfoRes = await fetchImpl(GOOGLE_USERINFO_URL, {
-        method: 'GET',
-        headers: {
-          Authorization: `Bearer ${tokenBody.access_token}`,
-          Accept: 'application/json',
-        },
-        signal: AbortSignal.timeout(10_000),
-      });
-    } catch (err) {
-      logger.error(`[seeker-oauth] Google userinfo network error: ${err.message}`);
-      throw httpError(502, 'OAUTH_USERINFO_FAILED', 'Unable to retrieve your Google profile.');
-    }
-
-    const userinfo = await userinfoRes.json().catch(() => ({}));
-    if (!userinfoRes.ok || !userinfo?.sub) {
-      logger.warn(`[seeker-oauth] Google userinfo failed [status=${userinfoRes.status}]`);
-      throw httpError(502, 'OAUTH_USERINFO_FAILED', 'Unable to verify your Google profile.');
-    }
-
-    if (idTokenClaims && String(idTokenClaims.sub) !== String(userinfo.sub)) {
-      throw httpError(401, 'OAUTH_IDENTITY_MISMATCH', 'Google identity verification mismatch.');
-    }
-
-    const emailVerified = userinfo.email_verified === true || userinfo.email_verified === 'true';
-    if (!emailVerified) {
-      throw httpError(403, 'OAUTH_EMAIL_UNVERIFIED', 'Your Google email address must be verified to sign in.');
-    }
-
-    const email = normalizeEmail(userinfo.email);
-    if (!email) {
-      throw httpError(400, 'OAUTH_EMAIL_INVALID', 'Google did not provide a valid email address.');
-    }
-
-    const googleSub = String(userinfo.sub).trim();
-    if (!googleSub || googleSub.length > 128) {
-      throw httpError(400, 'OAUTH_INVALID_SUBJECT', 'Google returned an invalid account identifier.');
-    }
-
-    return {
-      sub: googleSub,
-      email,
-      given_name: typeof userinfo.given_name === 'string' ? userinfo.given_name : null,
-      name: typeof userinfo.name === 'string' ? userinfo.name : null,
-    };
-  }
-
-  async function handleGoogleCallback({ code, state, error, stateCookieNonce } = {}, meta = {}) {
-    if (error) {
-      if (String(error).toLowerCase() === 'access_denied') {
-        throw httpError(400, 'OAUTH_ACCESS_DENIED', 'Google sign-in was cancelled.');
-      }
-      throw httpError(400, 'OAUTH_PROVIDER_ERROR', 'Google sign-in could not be completed.');
-    }
-
-    if (!isGoogleOAuthConfigured(config)) {
-      throw httpError(
-        501,
-        'GOOGLE_NOT_CONFIGURED',
-        'Google sign-in is not configured yet. Set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET.',
-      );
-    }
-
-    const cleanCode = typeof code === 'string' ? code.trim() : '';
-    const cleanState = typeof state === 'string' ? state.trim() : '';
-    const cleanCookieNonce = typeof stateCookieNonce === 'string' ? stateCookieNonce.trim() : '';
-
-    if (!cleanCode || !cleanState) {
-      throw httpError(400, 'OAUTH_INVALID_CALLBACK', 'Missing Google authorization code or state.');
-    }
-    if (!cleanCookieNonce) {
-      throw httpError(400, 'OAUTH_STATE_INVALID', 'OAuth verification cookie is missing or expired. Please try again.');
-    }
-    if (!kv || kv.isOpen === false) {
-      throw httpError(503, 'SERVICE_UNAVAILABLE', 'Session store is temporarily unavailable.');
-    }
-
-    const stateKey = oauthStateKey(cleanState);
-    const rawStored = await kv.get(stateKey);
-    // Single-use state: delete immediately even if verification fails (blocks replay)
-    await kv.del(stateKey);
-
-    if (!rawStored) {
-      throw httpError(400, 'OAUTH_STATE_INVALID', 'OAuth session expired or already used. Please try again.');
-    }
-
-    let stored;
-    try {
-      stored = JSON.parse(rawStored);
-    } catch {
-      throw httpError(400, 'OAUTH_STATE_INVALID', 'Malformed OAuth state.');
-    }
-
-    if (
-      stored.role !== 'seeker' ||
-      !stored.stateCookieHash ||
-      !timingSafeEqualHex(stored.stateCookieHash, sha256Hex(cleanCookieNonce))
-    ) {
-      throw httpError(400, 'OAUTH_STATE_INVALID', 'OAuth CSRF verification failed. Please start sign-in again.');
-    }
-
-    const googleProfile = await exchangeCodeWithGoogle({
-      code: cleanCode,
-      codeVerifier: stored.codeVerifier,
-      expectedNonce: stored.nonce,
-    });
-
-    const client = await pool.connect();
-    let committed = false;
-
-    try {
-      await client.query('BEGIN');
-
-      const existingRes = await client.query(
-        `SELECT id, primary_role, email, google_sub, auth_provider, status, email_verified_at, created_at
-         FROM accounts
-         WHERE google_sub = $1 OR email = $2
-         FOR UPDATE`,
-        [googleProfile.sub, googleProfile.email],
-      );
-
-      // Defense-in-depth: if ANY matching account is not a seeker (admin, practitioner, listener, coordinator),
-      // hard-block OAuth sign-in immediately without mutating that account.
-      const nonSeekerMatch = existingRes.rows.find((row) => row.primary_role !== 'seeker');
-      if (nonSeekerMatch) {
-        await writeAudit(client, {
-          actorId: nonSeekerMatch.id,
-          actorRole: nonSeekerMatch.primary_role,
-          action: 'SEEKER_OAUTH_ROLE_BLOCKED',
-          targetType: 'account',
-          targetId: nonSeekerMatch.id,
-          reason: 'Non-seeker account attempted one-click Google OAuth login',
-          metadata: {
-            blockedRole: nonSeekerMatch.primary_role,
-            provider: 'google',
-          },
-          meta,
-        });
-        await client.query('COMMIT');
-        committed = true;
-        throw httpError(
-          403,
-          'OAUTH_ROLE_NOT_ALLOWED',
-          'Google one-click sign-in is only available for regular users (seekers). Practitioners must sign in via OTP and Admins must sign in with email & password.',
-        );
-      }
-
-      if (existingRes.rowCount > 1) {
-        throw httpError(
-          409,
-          'OAUTH_ACCOUNT_CONFLICT',
-          'This Google identity conflicts with another account record. Please contact support.',
-        );
-      }
-
-      let account;
-      let profile;
-      let isNewAccount = false;
-
-      if (existingRes.rowCount === 1) {
-        const existing = existingRes.rows[0];
-
-        if (existing.google_sub && existing.google_sub !== googleProfile.sub) {
-          throw httpError(
-            409,
-            'OAUTH_ACCOUNT_CONFLICT',
-            'This email is already linked to a different Google account.',
-          );
-        }
-
-        if (['suspended', 'deactivated'].includes(existing.status)) {
-          await writeAudit(client, {
-            actorId: existing.id,
-            actorRole: 'seeker',
-            action: 'SEEKER_OAUTH_INACTIVE_BLOCKED',
-            targetType: 'account',
-            targetId: existing.id,
-            reason: `Seeker account status is ${existing.status}`,
-            metadata: { status: existing.status, provider: 'google' },
-            meta,
-          });
-          await client.query('COMMIT');
-          committed = true;
-          throw httpError(403, 'ACCOUNT_INACTIVE', `This user account is ${existing.status}.`);
-        }
-
-        const updRes = await client.query(
-          `UPDATE accounts
-           SET google_sub = COALESCE(google_sub, $2),
-               email = COALESCE(email, $3),
-               email_verified_at = COALESCE(email_verified_at, now()),
-               auth_provider = CASE WHEN auth_provider = 'otp_only' THEN 'google' ELSE auth_provider END,
-               status = CASE WHEN status IN ('pending', 'provisional') THEN 'active' ELSE status END,
-               last_login_at = now()
-           WHERE id = $1
-           RETURNING id, primary_role, email, auth_provider, status, email_verified_at, last_login_at, created_at`,
-          [existing.id, googleProfile.sub, googleProfile.email],
-        );
-        account = updRes.rows[0];
-
-        const defaultAlias = deriveInitialAlias(googleProfile);
-        await client.query(
-          `INSERT INTO seeker_profiles (account_id, display_alias)
-           VALUES ($1, $2)
-           ON CONFLICT (account_id) DO NOTHING`,
-          [account.id, defaultAlias],
-        );
-
-        const profRes = await client.query(
-          `SELECT display_alias, preferred_languages, gender_pref, reminders_opt_in
-           FROM seeker_profiles
-           WHERE account_id = $1`,
-          [account.id],
-        );
-        profile = profRes.rows[0] || {
-          display_alias: defaultAlias,
-          preferred_languages: ['hi', 'en'],
-          gender_pref: null,
-          reminders_opt_in: false,
-        };
-      } else {
-        isNewAccount = true;
-        // HARDCODED primary_role = 'seeker' — never derived from client input
-        const insRes = await client.query(
-          `INSERT INTO accounts (primary_role, email, auth_provider, google_sub, email_verified_at, status, last_login_at)
-           VALUES ('seeker', $1, 'google', $2, now(), 'active', now())
-           RETURNING id, primary_role, email, auth_provider, status, email_verified_at, last_login_at, created_at`,
-          [googleProfile.email, googleProfile.sub],
-        );
-        account = insRes.rows[0];
-
-        const initialAlias = deriveInitialAlias(googleProfile);
-        const profIns = await client.query(
-          `INSERT INTO seeker_profiles (account_id, display_alias)
-           VALUES ($1, $2)
-           RETURNING display_alias, preferred_languages, gender_pref, reminders_opt_in`,
-          [account.id, initialAlias],
-        );
-        profile = profIns.rows[0];
-      }
-
-      // Optionally link the user's anonymous browser device & prior unlinked cases
-      if (stored.deviceHash) {
-        const devRes = await client.query(
-          `UPDATE seeker_devices
-           SET claimed_account_id = $2
-           WHERE device_fingerprint_sha256 = $1
-             AND (claimed_account_id IS NULL OR claimed_account_id = $2)
-           RETURNING id`,
-          [stored.deviceHash, account.id],
-        );
-        const claimedDeviceId = devRes.rows[0]?.id || null;
-        if (claimedDeviceId) {
-          await client.query(
-            `UPDATE support_cases
-             SET seeker_account_id = $2
-             WHERE seeker_device_id = $1 AND seeker_account_id IS NULL`,
-            [claimedDeviceId, account.id],
-          );
-        }
-      }
-
-      const tokens = await createSeekerAuthSession(client, {
-        accountId: account.id,
-        email: account.email,
-        meta,
-      });
-
-      await writeAudit(client, {
-        actorId: account.id,
-        actorRole: 'seeker',
-        action: isNewAccount ? 'SEEKER_OAUTH_SIGNUP' : 'SEEKER_OAUTH_LOGIN',
-        targetType: 'account',
-        targetId: account.id,
-        metadata: {
-          provider: 'google',
-          isNewAccount,
-          deviceClaimed: Boolean(stored.deviceHash),
-        },
-        meta,
-      });
-
-      await client.query('COMMIT');
-      committed = true;
-
-      return {
-        user: {
-          accountId: account.id,
-          role: 'seeker',
-          email: account.email || null,
-          maskedEmail: maskEmail(account.email),
-          maskedPhone: maskPhone(account.phone_e164),
-          authProvider: account.auth_provider,
-          status: account.status,
-          displayAlias: profile.display_alias,
-          preferredLanguages: profile.preferred_languages || ['hi', 'en'],
-          genderPref: profile.gender_pref || null,
-          remindersOptIn: Boolean(profile.reminders_opt_in),
-          emailVerified: Boolean(account.email_verified_at),
-          phoneVerified: Boolean(account.phone_verified_at),
-          lastLoginAt: account.last_login_at,
-          createdAt: account.created_at,
-        },
-        tokens,
-        isNewAccount,
-        nextPath: sanitizeSeekerNextPath(stored.nextPath),
-      };
-    } catch (err) {
-      if (!committed) {
-        await client.query('ROLLBACK').catch(() => {});
-      }
-      throw err;
-    } finally {
-      client.release();
-    }
-  }
+  // OAuth methods delegate directly to the isolated `src/modules/oauth/` module
+  const getGoogleStatus = () => oauthService.getGoogleStatus();
+  const startGoogleOAuth = (opts = {}, meta = {}) => oauthService.startGoogleOAuth(opts, meta);
+  const handleGoogleCallback = (params = {}, meta = {}) => oauthService.handleGoogleCallback(params, meta);
 
   // --------------------------------------------------------------------------
   // 2B. SIMPLE PHONE NUMBER LOGIN (OTP-BASED, SEEKER ROLE ONLY)

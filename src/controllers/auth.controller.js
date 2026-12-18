@@ -2,7 +2,7 @@ import * as authService from '../services/auth/auth.services.js';
 import logger from '../utils/logger.js'
 import * as otpService from '../services/auth/otp.services.js'
 import {sendSuccess, sendError} from '../utils/response.js'
-import { createSeekerOAuthHandlers } from '../modules/seekers/routes.js';
+import { createOAuthHandlers } from '../modules/oauth/routes.js';
 
 export async function signup(req, res) {
   logger.info("process of signup started")
@@ -107,7 +107,7 @@ let seekerOAuthHandlers = null;
 
 function getSeekerOAuthHandlers() {
   if (!seekerOAuthHandlers) {
-    seekerOAuthHandlers = createSeekerOAuthHandlers();
+    seekerOAuthHandlers = createOAuthHandlers();
   }
   return seekerOAuthHandlers;
 }
