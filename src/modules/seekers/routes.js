@@ -126,7 +126,38 @@ export function createSeekersRouter(deps = {}) {
   const authLimiter = createScopedRateLimiter({ kv, bucket: 'seeker-auth', max: 30, windowSec: 600, failClosed: true });
   const writeLimiter = createScopedRateLimiter({ kv, bucket: 'seeker-write', max: 60, windowSec: 600, failClosed: false });
 
-  // ---- Simple Phone Number Login (User / Seeker ONLY) ----
+  // ---- Unified Email or Phone OTP Login (User / Seeker ONLY) ----
+  router.post(
+    '/auth/send-otp',
+    otpLimiter,
+    asyncHandler(async (req, res) => {
+      const data = await service.sendLoginOtp(req.body || {}, requestMeta(req));
+      return res.json({ success: true, data });
+    }),
+  );
+
+  router.post(
+    '/auth/verify-otp',
+    authLimiter,
+    asyncHandler(async (req, res) => {
+      const result = await service.verifyLoginOtp(req.body || {}, requestMeta(req));
+      const csrfToken = setSeekerSessionCookies(res, result.tokens, config);
+      return res.json({
+        success: true,
+        data: {
+          user: result.user,
+          tokens: {
+            accessToken: result.tokens.accessToken,
+            refreshToken: result.tokens.refreshToken,
+          },
+          csrfToken,
+          isNewAccount: result.isNewAccount,
+        },
+      });
+    }),
+  );
+
+  // ---- Legacy Phone Number Login Aliases (kept for backward compatibility) ----
   router.post(
     '/auth/phone/send-otp',
     otpLimiter,

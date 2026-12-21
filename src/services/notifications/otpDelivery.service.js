@@ -36,7 +36,7 @@ function escapeHtml(str) {
     .replace(/'/g, '&#39;');
 }
 
-function buildEmailHtml({ recipientName, otp, purpose, ttlMinutes, verificationUrl = null }) {
+function buildEmailHtml({ recipientName, otp, purpose, ttlMinutes, verificationUrl = null, portalLabel = 'psycBridge Practitioner Portal' }) {
   const label = purpose === 'login' ? 'sign-in' : 'practitioner registration';
   const linkBlock = verificationUrl
     ? `
@@ -53,7 +53,7 @@ function buildEmailHtml({ recipientName, otp, purpose, ttlMinutes, verificationU
 
   return `
     <div style="font-family: Inter, Arial, sans-serif; max-width: 480px; margin: 0 auto; color: #0A2540; padding: 24px; border: 1px solid #E2E8F0; border-radius: 10px;">
-      <p style="font-size: 13px; font-weight: 700; color: #0F5257; margin: 0 0 8px;">psycBridge Practitioner Portal</p>
+      <p style="font-size: 13px; font-weight: 700; color: #0F5257; margin: 0 0 8px;">${escapeHtml(portalLabel)}</p>
       <h2 style="font-size: 20px; margin: 0 0 12px;">Your verification code</h2>
       <p style="font-size: 14px; color: #334155; line-height: 1.5;">
         Hi ${escapeHtml(recipientName || 'Practitioner')}, use the one-time code below${verificationUrl ? ' or click the verification button' : ''} to complete your ${escapeHtml(label)}.
@@ -97,7 +97,7 @@ export function createOtpDeliveryService(config = env, deps = {}) {
     };
   }
 
-  async function sendEmailOtp({ email, otp, purpose, recipientName, ttlSec = 600, verificationUrl = null }) {
+  async function sendEmailOtp({ email, otp, purpose, recipientName, ttlSec = 600, verificationUrl = null, portalLabel }) {
     if (!emailClient.isConfigured()) {
       return handleUnconfigured('email', email, otp, purpose, `${emailClient.provider} credentials missing`, {
         verificationUrl,
@@ -110,7 +110,7 @@ export function createOtpDeliveryService(config = env, deps = {}) {
       to: email,
       subject: purpose === 'login' ? 'psycBridge Sign-In OTP' : 'Verify your psycBridge email address',
       text: `Your psycBridge verification code is ${otp}.${textLink}\nIt expires in ${ttlMinutes} minutes. Do not share this code.`,
-      html: buildEmailHtml({ recipientName, otp, purpose, ttlMinutes, verificationUrl }),
+      html: buildEmailHtml({ recipientName, otp, purpose, ttlMinutes, verificationUrl, ...(portalLabel ? { portalLabel } : {}) }),
     });
     return {
       delivered: true,
@@ -438,11 +438,11 @@ export function createOtpDeliveryService(config = env, deps = {}) {
   }
 
   return {
-    sendOtp({ channel, target, otp, purpose, recipientName, ttlSec, verificationUrl = null }) {
+    sendOtp({ channel, target, otp, purpose, recipientName, ttlSec, verificationUrl = null, portalLabel }) {
       if (channel === 'phone') {
         return sendSmsOtp({ phoneE164: target, otp, purpose, ttlSec });
       }
-      return sendEmailOtp({ email: target, otp, purpose, recipientName, ttlSec, verificationUrl });
+      return sendEmailOtp({ email: target, otp, purpose, recipientName, ttlSec, verificationUrl, portalLabel });
     },
     sendApplicationSubmittedEmail,
     sendDecisionEmail,
