@@ -103,8 +103,12 @@ export default {
   TWILIO_AUTH_TOKEN: process.env.TWILIO_AUTH_TOKEN || '',
   TWILIO_FROM_NUMBER: process.env.TWILIO_FROM_NUMBER || '',
 
-  // KYC document storage & worker (local disk now, swap STORAGE_PROVIDER=s3 for cloud)
-  STORAGE_PROVIDER: (process.env.STORAGE_PROVIDER || 'local').toLowerCase(), // local | s3
+  // KYC document storage: local disk (dev) or Cloudflare R2 bucket (STORAGE_PROVIDER=r2)
+  STORAGE_PROVIDER: (process.env.STORAGE_PROVIDER || 'local').toLowerCase(), // local | r2
+  R2_ACCOUNT_ID: (process.env.R2_ACCOUNT_ID || '').trim(),
+  R2_ACCESS_KEY_ID: (process.env.R2_ACCESS_KEY_ID || '').trim(),
+  R2_SECRET_ACCESS_KEY: (process.env.R2_SECRET_ACCESS_KEY || '').trim(),
+  R2_BUCKET: (process.env.R2_BUCKET || '').trim(),
   KYC_STORAGE_DIR: process.env.KYC_STORAGE_DIR
     ? path.resolve(import.meta.dirname, '..', '..', process.env.KYC_STORAGE_DIR)
     : path.resolve(import.meta.dirname, '..', '..', 'storage', 'kyc'),
