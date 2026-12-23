@@ -26,57 +26,11 @@ function checkKey(key) {
   return k.replace(/^\/+/, '');
 }
 
-function resolveR2Endpoint({ accountId, endpoint }) {
-  const explicit = String(endpoint || '').trim();
-  if (explicit) {
-    const withProto = /^https?:\/\//i.test(explicit) ? explicit : `https://${explicit}`;
-    return new URL(withProto).origin;
-  }
-  const raw = String(accountId || '').trim();
-  if (!raw) {
-    throw Object.assign(
-      new Error('Cloudflare R2 storage misconfigured: R2_ACCOUNT_ID (or R2_ENDPOINT) is missing.'),
-      { statusCode: 500, code: 'STORAGE_CONFIG_ERROR' },
-    );
-  }
-  if (/^https?:\/\//i.test(raw) || raw.includes('.r2.cloudflarestorage.com')) {
-    const withProto = /^https?:\/\//i.test(raw) ? raw : `https://${raw}`;
-    return new URL(withProto).origin;
-  }
-  const cleanId = raw.replace(/^\/+|\/+$/g, '');
-  return `https://${cleanId}.r2.cloudflarestorage.com`;
-}
-
-function isNotFoundError(err) {
-  return (
-    err?.name === 'NoSuchKey' ||
-    err?.Code === 'NoSuchKey' ||
-    err?.name === 'NotFound' ||
-    err?.$metadata?.httpStatusCode === 404
-  );
-}
-
-export function createS3StorageProvider({ accountId, endpoint, accessKeyId, secretAccessKey, bucket, incomingDir }) {
-  const cleanBucket = String(bucket || '').trim();
-  const cleanAccessKeyId = String(accessKeyId || '').trim();
-  const cleanSecretAccessKey = String(secretAccessKey || '').trim();
-  const resolvedEndpoint = resolveR2Endpoint({ accountId, endpoint });
-
-  if (!cleanBucket || !cleanAccessKeyId || !cleanSecretAccessKey) {
-    throw Object.assign(
-      new Error('Cloudflare R2 storage misconfigured: R2_BUCKET, R2_ACCESS_KEY_ID, and R2_SECRET_ACCESS_KEY are required.'),
-      { statusCode: 500, code: 'STORAGE_CONFIG_ERROR' },
-    );
-  }
-
-  // forcePathStyle: true is REQUIRED for Cloudflare R2 so the SDK sends
-  // https://<accountId>.r2.cloudflarestorage.com/<bucket>/<key> instead of
-  // https://<bucket>.<accountId>.r2.cloudflarestorage.com/<key> (which fails R2 TLS).
+export function createS3StorageProvider({ accountId, accessKeyId, secretAccessKey, bucket, incomingDir }) {
   const client = new S3Client({
     region: 'auto',
-    endpoint: resolvedEndpoint,
-    forcePathStyle: true,
-    credentials: { accessKeyId: cleanAccessKeyId, secretAccessKey: cleanSecretAccessKey },
+    endpoint: `https://${accountId}.r2.cloudflarestorage.com`,
+    credentials: { accessKeyId, secretAccessKey },
     requestChecksumCalculation: 'WHEN_REQUIRED',
     responseChecksumValidation: 'WHEN_REQUIRED',
   });
@@ -96,18 +50,17 @@ export function createS3StorageProvider({ accountId, endpoint, accessKeyId, secr
 
   async function getText(key) {
     try {
-      const res = await client.send(new GetObjectCommand({ Bucket: cleanBucket, Key: checkKey(key) }));
+      const res = await client.send(new GetObjectCommand({ Bucket: bucket, Key: checkKey(key) }));
       return await res.Body.transformToString();
     } catch (err) {
-      if (isNotFoundError(err)) return null;
+      if (err.name === 'NoSuchKey') return null;
       throw err;
     }
   }
 
   return {
     provider: 's3',
-    bucket: cleanBucket,
-    endpoint: resolvedEndpoint,
+    bucket,
     incomingDir: stagingDir,
 
     async ensureBaseDirs() {
@@ -160,25 +113,25 @@ export function createS3StorageProvider({ accountId, endpoint, accessKeyId, secr
 
     async getReadStream(objectKey) {
       try {
-        const res = await client.send(new GetObjectCommand({ Bucket: cleanBucket, Key: checkKey(objectKey) }));
+        const res = await client.send(new GetObjectCommand({ Bucket: bucket, Key: checkKey(objectKey) }));
         return { stream: res.Body, sizeBytes: Number(res.ContentLength || 0) };
       } catch (err) {
-        if (isNotFoundError(err)) throw notFound();
+        if (err.name === 'NoSuchKey') throw notFound();
         throw err;
       }
     },
 
     async deleteObject(objectKey) {
       if (!objectKey) return;
-      await client.send(new DeleteObjectCommand({ Bucket: cleanBucket, Key: checkKey(objectKey) }));
+      await client.send(new DeleteObjectCommand({ Bucket: bucket, Key: checkKey(objectKey) }));
     },
 
     async deletePractitionerFolder(folderName) {
       if (!folderName) return;
       const prefix = `vault/${checkKey(folderName)}/`;
-      const list = await client.send(new ListObjectsV2Command({ Bucket: cleanBucket, Prefix: prefix }));
+      const list = await client.send(new ListObjectsV2Command({ Bucket: bucket, Prefix: prefix }));
       for (const obj of list.Contents || []) {
-        await client.send(new DeleteObjectCommand({ Bucket: cleanBucket, Key: obj.Key }));
+        await client.send(new DeleteObjectCommand({ Bucket: bucket, Key: obj.Key }));
       }
     },
   };

@@ -107,7 +107,6 @@ export default {
   // KYC document storage: local disk (dev) or Cloudflare R2 bucket (STORAGE_PROVIDER=r2)
   STORAGE_PROVIDER: (process.env.STORAGE_PROVIDER || 'local').toLowerCase(), // local | r2
   R2_ACCOUNT_ID: (process.env.R2_ACCOUNT_ID || '').trim(),
-  R2_ENDPOINT: (process.env.R2_ENDPOINT || '').trim(),
   R2_ACCESS_KEY_ID: (process.env.R2_ACCESS_KEY_ID || '').trim(),
   R2_SECRET_ACCESS_KEY: (process.env.R2_SECRET_ACCESS_KEY || '').trim(),
   R2_BUCKET: (process.env.R2_BUCKET || '').trim(),
