@@ -110,11 +110,12 @@ export function createSeekersRouter(deps = {}) {
   const config = deps.config || env;
   const pool = deps.pool || getPool();
   const kv = deps.kv || redisClient;
+  const storage = deps.storage || null;
   const fetchImpl = deps.fetchImpl || globalThis.fetch;
   const otpDelivery = deps.otpDelivery || createOtpDeliveryService(config, { fetchImpl });
 
-  const service = deps.service || createSeekersService({ pool, kv, config, fetchImpl, otpDelivery });
-  const oauthHandlers = createOAuthHandlers({ pool, kv, config, fetchImpl });
+  const service = deps.service || createSeekersService({ pool, kv, storage, config, fetchImpl, otpDelivery });
+  const oauthHandlers = createOAuthHandlers({ pool, kv, storage, config, fetchImpl });
 
   const router = Router();
   router.use(securityHeadersMiddleware);
@@ -248,6 +249,38 @@ export function createSeekersRouter(deps = {}) {
           ...(csrfToken ? { csrfToken } : {}),
         },
       });
+    }),
+  );
+
+  // ---- Authenticated Seeker Profile Picture (streamed from R2 / local bucket) ----
+  router.get(
+    '/me/avatar',
+    requireSeeker,
+    asyncHandler(async (req, res, next) => {
+      const meta = await service.getMyAvatarMeta(req.actor.accountId);
+      if (meta.etag && req.headers['if-none-match'] === meta.etag) {
+        res.setHeader('ETag', meta.etag);
+        res.setHeader('Cache-Control', 'private, max-age=3600');
+        res.setHeader('Cross-Origin-Resource-Policy', 'same-site');
+        return res.status(304).end();
+      }
+
+      const { stream, mimeType, sizeBytes, etag } = await service.openMyAvatarStream(req.actor.accountId);
+      res.setHeader('Content-Type', mimeType);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cross-Origin-Resource-Policy', 'same-site');
+      res.setHeader('Cache-Control', 'private, max-age=3600');
+      if (etag) res.setHeader('ETag', etag);
+      if (sizeBytes) res.setHeader('Content-Length', String(sizeBytes));
+
+      stream.on('error', (err) => {
+        if (!res.headersSent) {
+          next(err);
+        } else {
+          res.destroy(err);
+        }
+      });
+      stream.pipe(res);
     }),
   );
 

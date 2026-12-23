@@ -38,11 +38,13 @@ function cookieBase(config = env) {
   const rawSameSite = String(config.COOKIE_SAMESITE || 'strict').toLowerCase();
   const sameSite = ['strict', 'lax', 'none'].includes(rawSameSite) ? rawSameSite : 'strict';
   const isSecure = sameSite === 'none' || Boolean(config.COOKIE_SECURE) || config.NODE_ENV === 'production';
+  const domain = String(config.COOKIE_DOMAIN || '').trim();
   return {
     httpOnly: true,
     secure: isSecure,
     sameSite,
     path: '/',
+    ...(domain ? { domain } : {}),
   };
 }
 
@@ -87,6 +89,7 @@ export function setSeekerSessionCookies(res, { accessToken, refreshToken }, conf
     secure: base.secure,
     sameSite: base.sameSite,
     path: '/',
+    ...(base.domain ? { domain: base.domain } : {}),
     maxAge: 7 * 24 * 60 * 60 * 1000,
   });
   return csrf;
@@ -102,6 +105,7 @@ export function ensureSeekerCsrfCookie(req, res, config = env) {
       secure: base.secure,
       sameSite: base.sameSite,
       path: '/',
+      ...(base.domain ? { domain: base.domain } : {}),
       maxAge: 7 * 24 * 60 * 60 * 1000,
     });
   }
@@ -117,6 +121,7 @@ export function clearSeekerSessionCookies(res, config = env) {
     secure: base.secure,
     sameSite: base.sameSite,
     path: '/',
+    ...(base.domain ? { domain: base.domain } : {}),
   });
   clearOAuthStateCookie(res, config);
 }

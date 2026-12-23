@@ -5,6 +5,7 @@
 
 import crypto from 'node:crypto';
 import fsPromises from 'node:fs/promises';
+import bcrypt from 'bcryptjs';
 import env from '../../config/env.js';
 import {
   generateNumericOtp,
@@ -42,14 +43,24 @@ import {
 } from './tokens.js';
 import {
   httpError,
+  validateForgotPasswordCompleteBody,
   validateLicensePrecheck,
   validateLoginIdentifier,
   validateOtpChannel,
   validateOtpCode,
   validateOtpSendBody,
+  validatePasswordLoginBody,
   validatePersonalStep,
+  validateSetPasswordBody,
   validateSubmitPayload,
 } from './validators.js';
+
+const BCRYPT_SALT_ROUNDS = 12;
+// Constant-time dummy bcrypt hash used when account is missing or has no password set
+const DUMMY_BCRYPT_HASH = '$2b$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy';
+const PASSWORD_LOGIN_MAX_FAILS = 5;
+const PASSWORD_LOGIN_LOCK_SEC = 900; // 15 minutes
+const PASSWORD_RESET_TICKET_TTL_SEC = 600; // 10 minutes
 
 function ensureKvReady(kv) {
   if (!kv || kv.isOpen === false) {
@@ -71,6 +82,18 @@ function otpCooldownKey(purpose, target) {
 
 function otpHourlyKey(target) {
   return `pb:rl:otp:${sha256Hex(String(target).toLowerCase())}`;
+}
+
+function passwordResetTicketKey(rawToken) {
+  return `pb:pwreset:ticket:${sha256Hex(String(rawToken))}`;
+}
+
+function passwordLoginFailKey(subject) {
+  return `pb:pro:pwfail:${sha256Hex(String(subject).toLowerCase())}`;
+}
+
+function passwordLoginLockKey(subject) {
+  return `pb:pro:pwlock:${sha256Hex(String(subject).toLowerCase())}`;
 }
 
 async function unlinkQuietly(filePath) {
@@ -124,7 +147,10 @@ export function createProfessionalsService({
     );
   }
 
-  async function issueOtp({ purpose, channel, target, accountId, recipientName, meta = {} }) {
+  async function issueOtp({ purpose, channel, target, accountId, recipientName, meta = {}, requireRedis = false }) {
+    if (requireRedis) {
+      ensureKvReady(kv);
+    }
     const targetLower = String(target).toLowerCase();
     const targetHash = sha256Hex(targetLower);
     const kvReady = Boolean(kv && kv.isOpen !== false);
@@ -188,41 +214,48 @@ export function createProfessionalsService({
       channel,
       target,
       otp,
-      purpose: purpose === 'login' ? 'login' : 'register',
+      purpose: purpose === 'password_reset' ? 'password_reset' : purpose === 'login' ? 'login' : 'register',
       recipientName,
       ttlSec: otpTtlSec,
       verificationUrl,
     });
 
     // Persist hashed OTP & link token in PostgreSQL (NEVER plaintext!)
-    await pool.query(
-      `UPDATE otp_verifications
-       SET status = 'superseded'
-       WHERE account_id = $1 AND purpose = $2 AND status = 'pending'`,
-      [accountId, purpose],
-    );
-    await pool.query(
-      `INSERT INTO otp_verifications (
-         account_id, channel, purpose, target_sha256, target_masked,
-         otp_hmac, verify_token_sha256, max_attempts, status,
-         delivery_mode, delivery_provider, ip_hash, expires_at
-       )
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'pending', $9, $10, $11, $12)`,
-      [
-        accountId,
-        channel,
-        purpose,
-        targetHash,
-        delivery.maskedTarget,
-        hmac,
-        verifyTokenSha256,
-        otpMaxAttempts,
-        delivery.mode === 'live' ? 'live' : 'dev_console',
-        delivery.provider || null,
-        meta.ipHash || null,
-        expiresAtDate,
-      ],
-    );
+    try {
+      await pool.query(
+        `UPDATE otp_verifications
+         SET status = 'superseded'
+         WHERE account_id = $1 AND purpose = $2 AND status = 'pending'`,
+        [accountId, purpose],
+      );
+      await pool.query(
+        `INSERT INTO otp_verifications (
+           account_id, channel, purpose, target_sha256, target_masked,
+           otp_hmac, verify_token_sha256, max_attempts, status,
+           delivery_mode, delivery_provider, ip_hash, expires_at
+         )
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'pending', $9, $10, $11, $12)`,
+        [
+          accountId,
+          channel,
+          purpose,
+          targetHash,
+          delivery.maskedTarget,
+          hmac,
+          verifyTokenSha256,
+          otpMaxAttempts,
+          delivery.mode === 'live' ? 'live' : 'dev_console',
+          delivery.provider || null,
+          meta.ipHash || null,
+          expiresAtDate,
+        ],
+      );
+    } catch (err) {
+      // Allow Redis-backed password_reset OTPs to succeed even on pre-migration databases
+      if (!(purpose === 'password_reset' && kvReady && err?.code === '23514')) {
+        throw err;
+      }
+    }
 
     if (kvReady) {
       const key = otpKey(purpose, targetLower);
@@ -251,7 +284,10 @@ export function createProfessionalsService({
     };
   }
 
-  async function assertAndConsumeOtp({ purpose, target, accountId, code }) {
+  async function assertAndConsumeOtp({ purpose, target, accountId, code, requireRedis = false }) {
+    if (requireRedis) {
+      ensureKvReady(kv);
+    }
     const targetLower = String(target).toLowerCase();
     const targetHash = sha256Hex(targetLower);
     const key = otpKey(purpose, targetLower);
@@ -330,6 +366,10 @@ export function createProfessionalsService({
           );
         }
         return true;
+      }
+
+      if (requireRedis) {
+        throw httpError(404, 'OTP_NOT_FOUND', 'No active OTP found in Redis. Request a new 6-digit code.');
       }
     }
 
@@ -1448,7 +1488,7 @@ export function createProfessionalsService({
         phoneVerified: Boolean(acc.phone_verified_at),
         capabilities: capabilitiesForStage('submitted'),
         pendingProcessingDocuments,
-        loginHint: `Use Temporary Login ID "${codes.provisionalCode}", your verified email, or your mobile number with OTP to sign in.`,
+        loginHint: `Sign in anytime using Temporary Login ID "${codes.provisionalCode}", your verified email, or mobile number with your password (set one under Settings or Forgot Password) or OTP.`,
       };
 
       folderName = buildPractitionerFolderName(finalLegalName, accountId);
@@ -1509,6 +1549,7 @@ export function createProfessionalsService({
   async function getMe(accountId) {
     const res = await pool.query(
       `SELECT a.id, a.primary_role, a.email, a.phone_e164, a.status,
+              a.password_hash, a.auth_provider,
               a.phone_verified_at, a.email_verified_at, a.last_login_at, a.created_at,
               p.application_code, p.provisional_code, p.full_legal_name, p.public_alias,
               p.dob, p.gender, p.base_state, p.base_city, p.linkedin_url,
@@ -1571,6 +1612,8 @@ export function createProfessionalsService({
       accountId: r.id,
       role: r.primary_role,
       accountStatus: r.status,
+      hasPassword: Boolean(r.password_hash),
+      authProvider: r.auth_provider || 'otp_only',
       temporaryLoginId: r.provisional_code,
       provisionalWorkspaceId: r.provisional_code,
       applicationId: r.application_code,
@@ -1774,13 +1817,14 @@ export function createProfessionalsService({
   }
 
   // --------------------------------------------------------------------------
-  // 9. SIGN-IN VIA TEMPORARY LOGIN ID (PB-PROV-XXXXXX), MOBILE, OR EMAIL + OTP
+  // 9. SIGN-IN VIA PASSWORD (DEFAULT) OR OTP + REDIS FORGOT/SET PASSWORD
   // --------------------------------------------------------------------------
   async function findAccountByLoginIdentifier(parsed) {
     let query;
     if (parsed.kind === 'provisional_code') {
       query = `
         SELECT a.id, a.primary_role, a.email, a.phone_e164, a.status,
+               a.password_hash, a.auth_provider,
                p.full_legal_name, p.provisional_code, p.verification_stage
         FROM practitioner_profiles p
         JOIN accounts a ON a.id = p.account_id
@@ -1789,6 +1833,7 @@ export function createProfessionalsService({
     } else if (parsed.kind === 'email') {
       query = `
         SELECT a.id, a.primary_role, a.email, a.phone_e164, a.status,
+               a.password_hash, a.auth_provider,
                p.full_legal_name, p.provisional_code, p.verification_stage
         FROM accounts a
         JOIN practitioner_profiles p ON p.account_id = a.id
@@ -1797,6 +1842,7 @@ export function createProfessionalsService({
     } else {
       query = `
         SELECT a.id, a.primary_role, a.email, a.phone_e164, a.status,
+               a.password_hash, a.auth_provider,
                p.full_legal_name, p.provisional_code, p.verification_stage
         FROM accounts a
         JOIN practitioner_profiles p ON p.account_id = a.id
@@ -1804,7 +1850,443 @@ export function createProfessionalsService({
         LIMIT 1`;
     }
     const res = await pool.query(query, [parsed.value]);
-    return res.rows[0] || null;
+    const row = res.rows[0] || null;
+    if (row && row.primary_role !== 'practitioner') return null;
+    return row;
+  }
+
+  async function recordPasswordFailure(subject) {
+    if (!kv || kv.isOpen === false) return;
+    const fKey = passwordLoginFailKey(subject);
+    const lKey = passwordLoginLockKey(subject);
+    const fails = await kv.incr(fKey);
+    if (fails === 1) {
+      await kv.expire(fKey, PASSWORD_LOGIN_LOCK_SEC);
+    }
+    if (fails >= PASSWORD_LOGIN_MAX_FAILS) {
+      await kv.set(lKey, '1', { EX: PASSWORD_LOGIN_LOCK_SEC });
+      await kv.del(fKey);
+    }
+  }
+
+  async function clearPasswordFailures(subject) {
+    if (!kv || kv.isOpen === false) return;
+    await kv.del(passwordLoginFailKey(subject)).catch(() => {});
+    await kv.del(passwordLoginLockKey(subject)).catch(() => {});
+  }
+
+  async function loginWithPassword(body, meta = {}) {
+    const { parsed, password } = validatePasswordLoginBody(body);
+    const acc = await findAccountByLoginIdentifier(parsed);
+    const lockSubject = acc ? acc.id : `id:${parsed.value.toLowerCase()}`;
+
+    if (kv && kv.isOpen !== false) {
+      const locked = await kv.get(passwordLoginLockKey(lockSubject));
+      if (locked) {
+        throw httpError(
+          429,
+          'PASSWORD_LOGIN_LOCKED',
+          'Too many failed password attempts. Try again in 15 minutes, or use OTP / Forgot password.',
+          { retryAfterSec: PASSWORD_LOGIN_LOCK_SEC },
+        );
+      }
+    }
+
+    if (!acc) {
+      await bcrypt.compare(password, DUMMY_BCRYPT_HASH);
+      await recordPasswordFailure(lockSubject);
+      throw httpError(401, 'INVALID_CREDENTIALS', 'Invalid identifier or password.');
+    }
+
+    if (acc.status === 'pending') {
+      throw httpError(
+        400,
+        'APPLICATION_NOT_SUBMITTED',
+        'Your registration draft is not submitted yet. Continue onboarding via Step 1 with the same email and phone.',
+      );
+    }
+    if (!['provisional', 'active'].includes(acc.status)) {
+      throw httpError(403, 'ACCOUNT_INACTIVE', `Account is ${acc.status}. Contact support@psycbridge.in.`);
+    }
+
+    if (!acc.password_hash) {
+      await bcrypt.compare(password, DUMMY_BCRYPT_HASH);
+      throw httpError(
+        401,
+        'PASSWORD_NOT_SET',
+        'No password is set for this account yet. Click "Forgot password?" to set one after OTP verification, or sign in using OTP.',
+      );
+    }
+
+    const passwordOk = await bcrypt.compare(password, acc.password_hash);
+    if (!passwordOk) {
+      await recordPasswordFailure(lockSubject);
+      await writeAudit(pool, {
+        actorId: acc.id,
+        actorRole: acc.primary_role,
+        action: 'PRACTITIONER_LOGIN_PASSWORD_FAILED',
+        targetType: 'account',
+        targetId: acc.id,
+        metadata: { identifierKind: parsed.kind },
+        meta,
+      });
+      throw httpError(401, 'INVALID_CREDENTIALS', 'Invalid identifier or password.');
+    }
+
+    await clearPasswordFailures(lockSubject);
+    await pool.query('UPDATE accounts SET last_login_at = now() WHERE id = $1', [acc.id]);
+    const tokens = await createAuthSession(pool, {
+      accountId: acc.id,
+      role: acc.primary_role,
+      status: acc.status,
+      provisionalCode: acc.provisional_code,
+      meta,
+    });
+    await writeAudit(pool, {
+      actorId: acc.id,
+      actorRole: acc.primary_role,
+      action: 'PRACTITIONER_LOGIN_PASSWORD',
+      targetType: 'account',
+      targetId: acc.id,
+      metadata: { identifierKind: parsed.kind },
+      meta,
+    });
+
+    return {
+      user: {
+        accountId: acc.id,
+        role: acc.primary_role,
+        fullLegalName: acc.full_legal_name,
+        accountStatus: acc.status,
+        hasPassword: true,
+        temporaryLoginId: acc.provisional_code,
+        provisionalWorkspaceId: acc.provisional_code,
+        verificationStage: acc.verification_stage,
+        capabilities: capabilitiesForStage(acc.verification_stage),
+      },
+      tokens,
+    };
+  }
+
+  async function sendForgotPasswordOtp(body, meta = {}) {
+    ensureKvReady(kv);
+    const parsed = validateLoginIdentifier(body);
+    const acc = await findAccountByLoginIdentifier(parsed);
+    if (!acc) {
+      throw httpError(404, 'ACCOUNT_NOT_FOUND', 'No practitioner account matched that identifier.');
+    }
+    if (acc.status === 'pending') {
+      throw httpError(
+        400,
+        'APPLICATION_NOT_SUBMITTED',
+        'Your registration draft is not submitted yet. Continue onboarding via Step 1 with the same email and phone.',
+      );
+    }
+    if (!['provisional', 'active'].includes(acc.status)) {
+      throw httpError(403, 'ACCOUNT_INACTIVE', `Account is ${acc.status}. Contact support@psycbridge.in.`);
+    }
+
+    const channel = parsed.preferredChannel || (acc.email ? 'email' : 'phone');
+    const target = channel === 'phone' ? acc.phone_e164 : acc.email;
+    if (!target) {
+      throw httpError(400, 'CONTACT_NOT_PROVIDED', `No ${channel} is registered on this account.`);
+    }
+
+    const delivery = await issueOtp({
+      purpose: 'password_reset',
+      channel,
+      target,
+      accountId: acc.id,
+      recipientName: acc.full_legal_name,
+      meta,
+      requireRedis: true,
+    });
+
+    await writeAudit(pool, {
+      actorId: acc.id,
+      actorRole: acc.primary_role,
+      action: 'PRACTITIONER_PASSWORD_OTP_SENT',
+      targetType: 'account',
+      targetId: acc.id,
+      metadata: { identifierKind: parsed.kind, channel, hadPassword: Boolean(acc.password_hash) },
+      meta,
+    });
+
+    return {
+      ...delivery,
+      temporaryLoginId: acc.provisional_code,
+      verificationStage: acc.verification_stage,
+      hasPassword: Boolean(acc.password_hash),
+    };
+  }
+
+  async function verifyForgotPasswordOtp(body, meta = {}) {
+    ensureKvReady(kv);
+    const parsed = validateLoginIdentifier(body);
+    const code = validateOtpCode(body?.code ?? body?.otp);
+    const acc = await findAccountByLoginIdentifier(parsed);
+    if (!acc) {
+      throw httpError(401, 'INVALID_OTP', 'Invalid identifier or OTP code.');
+    }
+    if (!['provisional', 'active'].includes(acc.status)) {
+      throw httpError(403, 'ACCOUNT_INACTIVE', `Account is ${acc.status}.`);
+    }
+
+    const channel = parsed.preferredChannel || (acc.email ? 'email' : 'phone');
+    const target = channel === 'phone' ? acc.phone_e164 : acc.email;
+    if (!target) {
+      throw httpError(400, 'CONTACT_NOT_PROVIDED', `No ${channel} is registered on this account.`);
+    }
+
+    await assertAndConsumeOtp({
+      purpose: 'password_reset',
+      target,
+      accountId: acc.id,
+      code,
+      requireRedis: true,
+    });
+
+    const resetToken = generateOpaqueToken(32);
+    const ticketKey = passwordResetTicketKey(resetToken);
+    await kv.hSet(ticketKey, {
+      accountId: String(acc.id),
+      channel,
+      identifierKind: parsed.kind,
+      hadPassword: acc.password_hash ? '1' : '0',
+      expiresAt: String(Date.now() + PASSWORD_RESET_TICKET_TTL_SEC * 1000),
+    });
+    await kv.expire(ticketKey, PASSWORD_RESET_TICKET_TTL_SEC);
+
+    await writeAudit(pool, {
+      actorId: acc.id,
+      actorRole: acc.primary_role,
+      action: 'PRACTITIONER_PASSWORD_OTP_VERIFIED',
+      targetType: 'account',
+      targetId: acc.id,
+      metadata: { identifierKind: parsed.kind, channel, hadPassword: Boolean(acc.password_hash) },
+      meta,
+    });
+
+    return {
+      verified: true,
+      resetToken,
+      expiresInSec: PASSWORD_RESET_TICKET_TTL_SEC,
+      hasPassword: Boolean(acc.password_hash),
+      channel,
+      maskedTarget: channel === 'phone' ? maskPhone(target) : maskEmail(target),
+    };
+  }
+
+  async function completeForgotPassword(body, meta = {}) {
+    ensureKvReady(kv);
+    const input = validateForgotPasswordCompleteBody(body);
+
+    let acc = null;
+    if (input.mode === 'ticket') {
+      const ticketKey = passwordResetTicketKey(input.resetToken);
+      const ticket = await kv.hGetAll(ticketKey);
+      if (!ticket || !ticket.accountId || !ticket.expiresAt || Date.now() > Number(ticket.expiresAt)) {
+        await kv.del(ticketKey).catch(() => {});
+        throw httpError(
+          401,
+          'INVALID_RESET_TOKEN',
+          'OTP verification has expired or was already used. Request a fresh OTP and try again.',
+        );
+      }
+      // Single-use consumption prevents token replay
+      await kv.del(ticketKey);
+
+      const res = await pool.query(
+        `SELECT a.id, a.primary_role, a.email, a.phone_e164, a.status,
+                a.password_hash, a.auth_provider,
+                p.full_legal_name, p.provisional_code, p.verification_stage
+         FROM accounts a
+         JOIN practitioner_profiles p ON p.account_id = a.id
+         WHERE a.id = $1`,
+        [ticket.accountId],
+      );
+      acc = res.rows[0] || null;
+    } else {
+      acc = await findAccountByLoginIdentifier(input.parsed);
+      if (!acc) {
+        throw httpError(401, 'INVALID_OTP', 'Invalid identifier or OTP code.');
+      }
+      if (!['provisional', 'active'].includes(acc.status)) {
+        throw httpError(403, 'ACCOUNT_INACTIVE', `Account is ${acc.status}.`);
+      }
+      const channel = input.parsed.preferredChannel || (acc.email ? 'email' : 'phone');
+      const target = channel === 'phone' ? acc.phone_e164 : acc.email;
+      if (!target) {
+        throw httpError(400, 'CONTACT_NOT_PROVIDED', `No ${channel} is registered on this account.`);
+      }
+      await assertAndConsumeOtp({
+        purpose: 'password_reset',
+        target,
+        accountId: acc.id,
+        code: input.code,
+        requireRedis: true,
+      });
+    }
+
+    if (!acc || acc.primary_role !== 'practitioner') {
+      throw httpError(404, 'ACCOUNT_NOT_FOUND', 'Practitioner account not found.');
+    }
+    if (!['provisional', 'active'].includes(acc.status)) {
+      throw httpError(403, 'ACCOUNT_INACTIVE', `Account is ${acc.status}. Contact support@psycbridge.in.`);
+    }
+
+    const hadPassword = Boolean(acc.password_hash);
+    const passwordHash = await bcrypt.hash(input.newPassword, BCRYPT_SALT_ROUNDS);
+
+    const client = await pool.connect();
+    let tokens;
+    try {
+      await client.query('BEGIN');
+      await client.query(
+        `UPDATE accounts
+         SET password_hash = $2,
+             auth_provider = 'password',
+             last_login_at = now()
+         WHERE id = $1`,
+        [acc.id, passwordHash],
+      );
+      await client.query(
+        `UPDATE auth_sessions
+         SET revoked_at = now(), revoke_reason = 'password_reset'
+         WHERE account_id = $1 AND revoked_at IS NULL`,
+        [acc.id],
+      );
+      tokens = await createAuthSession(client, {
+        accountId: acc.id,
+        role: acc.primary_role,
+        status: acc.status,
+        provisionalCode: acc.provisional_code,
+        meta,
+      });
+      await writeAudit(client, {
+        actorId: acc.id,
+        actorRole: acc.primary_role,
+        action: hadPassword ? 'PRACTITIONER_PASSWORD_RESET_OTP' : 'PRACTITIONER_PASSWORD_SET_OTP',
+        targetType: 'account',
+        targetId: acc.id,
+        metadata: { hadPassword, mode: input.mode },
+        meta,
+      });
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw err;
+    } finally {
+      client.release();
+    }
+
+    await clearPasswordFailures(acc.id);
+
+    return {
+      passwordSet: true,
+      hadPassword,
+      user: {
+        accountId: acc.id,
+        role: acc.primary_role,
+        fullLegalName: acc.full_legal_name,
+        accountStatus: acc.status,
+        hasPassword: true,
+        temporaryLoginId: acc.provisional_code,
+        provisionalWorkspaceId: acc.provisional_code,
+        verificationStage: acc.verification_stage,
+        capabilities: capabilitiesForStage(acc.verification_stage),
+      },
+      tokens,
+    };
+  }
+
+  async function setMyPassword(actor, body, meta = {}) {
+    const { currentPassword, newPassword } = validateSetPasswordBody(body);
+
+    const accRes = await pool.query(
+      `SELECT id, primary_role, status, password_hash
+       FROM accounts
+       WHERE id = $1`,
+      [actor.accountId],
+    );
+    if (accRes.rowCount === 0) {
+      throw httpError(404, 'ACCOUNT_NOT_FOUND', 'Practitioner account not found.');
+    }
+    const acc = accRes.rows[0];
+    if (acc.primary_role !== 'practitioner') {
+      throw httpError(403, 'FORBIDDEN', 'Only practitioner accounts may use this endpoint.');
+    }
+    if (!['provisional', 'active'].includes(acc.status)) {
+      throw httpError(403, 'ACCOUNT_INACTIVE', `Account is ${acc.status}.`);
+    }
+
+    const hadPassword = Boolean(acc.password_hash);
+    if (hadPassword) {
+      if (!currentPassword) {
+        throw httpError(400, 'CURRENT_PASSWORD_REQUIRED', 'Enter your current password to change it.', {
+          fields: { currentPassword: 'Current password is required.' },
+        });
+      }
+      const ok = await bcrypt.compare(currentPassword, acc.password_hash);
+      if (!ok) {
+        throw httpError(401, 'INVALID_CURRENT_PASSWORD', 'Current password is incorrect.', {
+          fields: { currentPassword: 'Current password is incorrect.' },
+        });
+      }
+      if (currentPassword === newPassword) {
+        throw httpError(400, 'VALIDATION_ERROR', 'New password must be different from your current password.', {
+          fields: { newPassword: 'Choose a new password different from the current one.' },
+        });
+      }
+    }
+
+    const passwordHash = await bcrypt.hash(newPassword, BCRYPT_SALT_ROUNDS);
+
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query(
+        `UPDATE accounts
+         SET password_hash = $2,
+             auth_provider = 'password'
+         WHERE id = $1`,
+        [actor.accountId, passwordHash],
+      );
+      if (hadPassword && actor.jti) {
+        await client.query(
+          `UPDATE auth_sessions
+           SET revoked_at = now(), revoke_reason = 'password_changed'
+           WHERE account_id = $1 AND access_jti <> $2 AND revoked_at IS NULL`,
+          [actor.accountId, actor.jti],
+        );
+      }
+      await writeAudit(client, {
+        actorId: actor.accountId,
+        actorRole: acc.primary_role,
+        action: hadPassword ? 'PRACTITIONER_PASSWORD_CHANGED' : 'PRACTITIONER_PASSWORD_SET',
+        targetType: 'account',
+        targetId: actor.accountId,
+        metadata: { hadPassword },
+        meta,
+      });
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw err;
+    } finally {
+      client.release();
+    }
+
+    await clearPasswordFailures(actor.accountId);
+
+    return {
+      passwordSet: true,
+      hadPassword,
+      hasPassword: true,
+      message: hadPassword
+        ? 'Password updated successfully.'
+        : 'Password set successfully. You can now sign in with your password or OTP.',
+    };
   }
 
   async function sendLoginOtp(body) {
@@ -1880,6 +2362,7 @@ export function createProfessionalsService({
         role: acc.primary_role,
         fullLegalName: acc.full_legal_name,
         accountStatus: acc.status,
+        hasPassword: Boolean(acc.password_hash),
         temporaryLoginId: acc.provisional_code,
         provisionalWorkspaceId: acc.provisional_code,
         verificationStage: acc.verification_stage,
@@ -2006,6 +2489,11 @@ export function createProfessionalsService({
     withdrawApplication,
     sendLoginOtp,
     verifyLoginOtp,
+    loginWithPassword,
+    sendForgotPasswordOtp,
+    verifyForgotPasswordOtp,
+    completeForgotPassword,
+    setMyPassword,
     refreshSession,
     logoutSession,
   };

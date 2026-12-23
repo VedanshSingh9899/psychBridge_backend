@@ -81,6 +81,7 @@ export default {
   // Cryptography & cookie security (REQUIRED in production)
   OTP_HMAC_SECRET: process.env.OTP_HMAC_SECRET || '',
   PII_ENCRYPTION_KEY: process.env.PII_ENCRYPTION_KEY || '',
+  COOKIE_DOMAIN: (process.env.COOKIE_DOMAIN || '').trim(),
   COOKIE_SAMESITE: cookieSameSite,
   COOKIE_SECURE: cookieSameSite === 'none' || process.env.COOKIE_SECURE === 'true' || nodeEnv === 'production',
   CORS_ALLOWED_ORIGINS: (process.env.CORS_ALLOWED_ORIGINS || 'http://localhost:3001,http://localhost:3000,http://localhost:5173')
@@ -110,6 +111,7 @@ export default {
   R2_ACCESS_KEY_ID: (process.env.R2_ACCESS_KEY_ID || '').trim(),
   R2_SECRET_ACCESS_KEY: (process.env.R2_SECRET_ACCESS_KEY || '').trim(),
   R2_BUCKET: (process.env.R2_BUCKET || '').trim(),
+  R2_PUBLIC_BASE_URL: (process.env.R2_PUBLIC_BASE_URL || '').trim().replace(/\/+$/, ''),
   KYC_STORAGE_DIR: process.env.KYC_STORAGE_DIR
     ? path.resolve(import.meta.dirname, '..', '..', process.env.KYC_STORAGE_DIR)
     : path.resolve(import.meta.dirname, '..', '..', 'storage', 'kyc'),

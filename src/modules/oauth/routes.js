@@ -39,12 +39,14 @@ export function createOAuthHandlers(deps = {}) {
   const config = deps.config || env;
   const pool = deps.pool || getPool();
   const kv = deps.kv || redisClient;
+  const storage = deps.storage || null;
   const fetchImpl = deps.fetchImpl || globalThis.fetch;
-  const service = deps.service || createOAuthService({ pool, kv, config, fetchImpl });
+  const service = deps.service || createOAuthService({ pool, kv, storage, config, fetchImpl });
 
   function createStartHandler(fixedProvider = null) {
     return asyncHandler(async (req, res) => {
       const providerName = fixedProvider || req.params?.provider;
+      const callerOrigin = req.headers.origin || req.headers.referer || null;
       try {
         const result = await service.startOAuth(
           providerName,
@@ -52,6 +54,7 @@ export function createOAuthHandlers(deps = {}) {
             role: req.query?.role,
             next: req.query?.next,
             deviceUuid: req.query?.device_uuid,
+            returnOrigin: callerOrigin,
           },
           requestMeta(req),
         );
@@ -71,7 +74,7 @@ export function createOAuthHandlers(deps = {}) {
         return res.redirect(302, result.authUrl);
       } catch (err) {
         if (!wantsJson(req)) {
-          return res.redirect(302, buildOAuthErrorRedirectUrl(err, config));
+          return res.redirect(302, buildOAuthErrorRedirectUrl(err, config, callerOrigin));
         }
         throw err;
       }
@@ -113,7 +116,8 @@ export function createOAuthHandlers(deps = {}) {
           });
         }
 
-        const target = `${frontendBaseUrl(config)}${result.nextPath}?auth=${encodeURIComponent(providerName)}_success`;
+        const targetBase = result.returnOrigin || frontendBaseUrl(config);
+        const target = `${targetBase}${result.nextPath}?auth=${encodeURIComponent(providerName)}_success`;
         return res.redirect(302, target);
       } catch (err) {
         clearOAuthStateCookie(res, config);
@@ -138,11 +142,13 @@ export function createOAuthRouter(deps = {}) {
   const config = deps.config || env;
   const pool = deps.pool || getPool();
   const kv = deps.kv || redisClient;
+  const storage = deps.storage || null;
   const fetchImpl = deps.fetchImpl || globalThis.fetch;
 
   const { service, createStartHandler, createCallbackHandler } = createOAuthHandlers({
     pool,
     kv,
+    storage,
     config,
     fetchImpl,
     service: deps.service,

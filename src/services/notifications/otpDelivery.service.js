@@ -37,7 +37,12 @@ function escapeHtml(str) {
 }
 
 function buildEmailHtml({ recipientName, otp, purpose, ttlMinutes, verificationUrl = null, portalLabel = 'psycBridge Practitioner Portal' }) {
-  const label = purpose === 'login' ? 'sign-in' : 'practitioner registration';
+  const label =
+    purpose === 'password_reset'
+      ? 'password setup or reset'
+      : purpose === 'login'
+        ? 'sign-in'
+        : 'practitioner registration';
   const linkBlock = verificationUrl
     ? `
       <div style="text-align: center; margin: 20px 0;">
@@ -108,7 +113,12 @@ export function createOtpDeliveryService(config = env, deps = {}) {
     const info = await emailClient.sendMail({
       from: resolveFromAddress(config),
       to: email,
-      subject: purpose === 'login' ? 'psycBridge Sign-In OTP' : 'Verify your psycBridge email address',
+      subject:
+        purpose === 'password_reset'
+          ? 'psycBridge Password Setup / Reset OTP'
+          : purpose === 'login'
+            ? 'psycBridge Sign-In OTP'
+            : 'Verify your psycBridge email address',
       text: `Your psycBridge verification code is ${otp}.${textLink}\nIt expires in ${ttlMinutes} minutes. Do not share this code.`,
       html: buildEmailHtml({ recipientName, otp, purpose, ttlMinutes, verificationUrl, ...(portalLabel ? { portalLabel } : {}) }),
     });

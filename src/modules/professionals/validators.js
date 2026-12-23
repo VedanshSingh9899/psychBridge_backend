@@ -628,3 +628,71 @@ export function validateLoginIdentifier(body = {}) {
     fields: { identifier: 'Unrecognized identifier format.' },
   });
 }
+
+export const MIN_PASSWORD_LENGTH = 8;
+export const MAX_PASSWORD_LENGTH = 128;
+
+export function validateNewPassword(rawPassword, fieldName = 'newPassword') {
+  if (typeof rawPassword !== 'string' || rawPassword.length < MIN_PASSWORD_LENGTH || rawPassword.trim().length === 0) {
+    throw httpError(
+      400,
+      'VALIDATION_ERROR',
+      `Password must be at least ${MIN_PASSWORD_LENGTH} characters long.`,
+      { fields: { [fieldName]: `Enter at least ${MIN_PASSWORD_LENGTH} characters.` } },
+    );
+  }
+  if (rawPassword.length > MAX_PASSWORD_LENGTH) {
+    throw httpError(
+      400,
+      'VALIDATION_ERROR',
+      `Password must be at most ${MAX_PASSWORD_LENGTH} characters long.`,
+      { fields: { [fieldName]: `Maximum length is ${MAX_PASSWORD_LENGTH} characters.` } },
+    );
+  }
+  return rawPassword;
+}
+
+export function validatePasswordLoginBody(body = {}) {
+  const parsed = validateLoginIdentifier(body);
+  const password = typeof body?.password === 'string' ? body.password : '';
+  if (!password || password.length > MAX_PASSWORD_LENGTH) {
+    throw httpError(400, 'VALIDATION_ERROR', 'Enter your password.', {
+      fields: { password: 'Password is required.' },
+    });
+  }
+  return { parsed, password };
+}
+
+export function validateSetPasswordBody(body = {}) {
+  const rawNew = body?.newPassword ?? body?.password;
+  const newPassword = validateNewPassword(rawNew, 'newPassword');
+  if (body?.confirmPassword !== undefined && body.confirmPassword !== newPassword) {
+    throw httpError(400, 'VALIDATION_ERROR', 'New password and confirmation do not match.', {
+      fields: { confirmPassword: 'Passwords do not match.' },
+    });
+  }
+  const currentPassword =
+    typeof body?.currentPassword === 'string' && body.currentPassword.length > 0
+      ? body.currentPassword.slice(0, MAX_PASSWORD_LENGTH)
+      : null;
+  return { currentPassword, newPassword };
+}
+
+export function validateForgotPasswordCompleteBody(body = {}) {
+  const rawNew = body?.newPassword ?? body?.password;
+  const newPassword = validateNewPassword(rawNew, 'newPassword');
+  if (body?.confirmPassword !== undefined && body.confirmPassword !== newPassword) {
+    throw httpError(400, 'VALIDATION_ERROR', 'New password and confirmation do not match.', {
+      fields: { confirmPassword: 'Passwords do not match.' },
+    });
+  }
+
+  const resetToken = asNullableString(body?.resetToken, 200);
+  if (resetToken) {
+    return { mode: 'ticket', resetToken, newPassword };
+  }
+
+  const parsed = validateLoginIdentifier(body);
+  const code = validateOtpCode(body?.code ?? body?.otp);
+  return { mode: 'otp', parsed, code, newPassword };
+}

@@ -5,11 +5,18 @@
 
 import crypto from 'node:crypto';
 import env from '../../config/env.js';
+import { createStorageProvider } from '../../services/storage/index.js';
 import { maskEmail, maskPhone } from '../../utils/crypto.js';
+import logger from '../../utils/logger.js';
 import { createRefreshTokenPair } from '../professionals/tokens.js';
 import { httpError } from '../professionals/validators.js';
 import { signSeekerAccessToken } from '../seekers/tokens.js';
-import { assertSeekerOnlyRoleParam, sanitizeOAuthNextPath } from './config.js';
+import { buildSeekerAvatarFields, syncSeekerGoogleAvatar } from './avatarSync.js';
+import {
+  assertSeekerOnlyRoleParam,
+  resolveAllowedReturnOrigin,
+  sanitizeOAuthNextPath,
+} from './config.js';
 import { createOAuthProviderRegistry } from './providers/index.js';
 import { consumeAndVerifyOAuthState, issueOAuthState } from './stateStore.js';
 
@@ -51,11 +58,20 @@ function deriveInitialAlias(profile) {
 export function createOAuthService({
   pool,
   kv,
+  storage = null,
   config = env,
   fetchImpl = globalThis.fetch,
 }) {
   const registry = createOAuthProviderRegistry({ config, fetchImpl });
   const stateTtlSec = Math.max(60, Number(config.GOOGLE_STATE_TTL_SEC) || 600);
+  let resolvedStorage = storage;
+
+  function getStorageProvider() {
+    if (!resolvedStorage) {
+      resolvedStorage = createStorageProvider(config);
+    }
+    return resolvedStorage;
+  }
 
   async function writeAudit(db, {
     actorId = null,
@@ -108,7 +124,7 @@ export function createOAuthService({
     return getProviderStatus('google');
   }
 
-  async function startOAuth(providerName, { role, next, deviceUuid } = {}, meta = {}) {
+  async function startOAuth(providerName, { role, next, deviceUuid, returnOrigin } = {}, meta = {}) {
     // Hard-block any attempt to initiate OAuth for admin/practitioner/listener
     assertSeekerOnlyRoleParam(role);
 
@@ -116,11 +132,13 @@ export function createOAuthService({
     provider.assertConfigured();
 
     const nextPath = sanitizeOAuthNextPath(next);
+    const safeReturnOrigin = resolveAllowedReturnOrigin(returnOrigin, config);
     const issued = await issueOAuthState({
       kv,
       provider: provider.name,
       stateTtlSec,
       nextPath,
+      returnOrigin: safeReturnOrigin,
       deviceUuid,
       meta,
     });
@@ -136,6 +154,7 @@ export function createOAuthService({
       authUrl,
       stateCookieNonce: issued.stateCookieNonce,
       nextPath: issued.nextPath,
+      returnOrigin: safeReturnOrigin,
     };
   }
 
@@ -271,7 +290,9 @@ export function createOAuthService({
         );
 
         const profRes = await client.query(
-          `SELECT display_alias, preferred_languages, gender_pref, reminders_opt_in
+          `SELECT display_alias, preferred_languages, gender_pref, reminders_opt_in,
+                  avatar_storage_provider, avatar_storage_bucket, avatar_object_key,
+                  avatar_mime_type, avatar_size_bytes, avatar_sha256, avatar_source_url
            FROM seeker_profiles
            WHERE account_id = $1`,
           [account.id],
@@ -281,6 +302,13 @@ export function createOAuthService({
           preferred_languages: ['hi', 'en'],
           gender_pref: null,
           reminders_opt_in: false,
+          avatar_storage_provider: null,
+          avatar_storage_bucket: null,
+          avatar_object_key: null,
+          avatar_mime_type: null,
+          avatar_size_bytes: null,
+          avatar_sha256: null,
+          avatar_source_url: null,
         };
       } else {
         isNewAccount = true;
@@ -297,7 +325,9 @@ export function createOAuthService({
         const profIns = await client.query(
           `INSERT INTO seeker_profiles (account_id, display_alias)
            VALUES ($1, $2)
-           RETURNING display_alias, preferred_languages, gender_pref, reminders_opt_in`,
+           RETURNING display_alias, preferred_languages, gender_pref, reminders_opt_in,
+                     avatar_storage_provider, avatar_storage_bucket, avatar_object_key,
+                     avatar_mime_type, avatar_size_bytes, avatar_sha256, avatar_source_url`,
           [account.id, initialAlias],
         );
         profile = profIns.rows[0];
@@ -340,12 +370,67 @@ export function createOAuthService({
           provider: provider.name,
           isNewAccount,
           deviceClaimed: Boolean(stored.deviceHash),
+          hasGooglePicture: Boolean(identity.picture),
         },
         meta,
       });
 
       await client.query('COMMIT');
       committed = true;
+
+      // Best-effort sync of Google profile picture -> Cloudflare R2 / storage bucket
+      // Runs AFTER DB commit so external HTTP/bucket I/O never holds PostgreSQL row locks
+      // and a transient avatar fetch/upload failure never blocks user sign-in.
+      if (identity.picture) {
+        try {
+          const synced = await syncSeekerGoogleAvatar({
+            accountId: account.id,
+            pictureUrl: identity.picture,
+            existingAvatarObjectKey: profile.avatar_object_key || null,
+            existingAvatarSourceUrl: profile.avatar_source_url || null,
+            storage: getStorageProvider(),
+            fetchImpl,
+          });
+          if (synced && !synced.skipped) {
+            await pool.query(
+              `UPDATE seeker_profiles
+               SET avatar_storage_provider = $2,
+                   avatar_storage_bucket   = $3,
+                   avatar_object_key       = $4,
+                   avatar_mime_type        = $5,
+                   avatar_size_bytes       = $6,
+                   avatar_sha256           = $7,
+                   avatar_source_url       = $8,
+                   avatar_updated_at       = now()
+               WHERE account_id = $1`,
+              [
+                account.id,
+                synced.storageProvider,
+                synced.storageBucket,
+                synced.objectKey,
+                synced.mimeType,
+                synced.sizeBytes,
+                synced.sha256,
+                synced.sourceUrl,
+              ],
+            );
+            profile = {
+              ...profile,
+              avatar_storage_provider: synced.storageProvider,
+              avatar_storage_bucket: synced.storageBucket,
+              avatar_object_key: synced.objectKey,
+              avatar_mime_type: synced.mimeType,
+              avatar_size_bytes: synced.sizeBytes,
+              avatar_sha256: synced.sha256,
+              avatar_source_url: synced.sourceUrl,
+            };
+          }
+        } catch (avatarErr) {
+          logger.warn(`[oauth:avatar] best-effort avatar sync failed for account=${account.id}: ${avatarErr.message}`);
+        }
+      }
+
+      const avatarFields = buildSeekerAvatarFields(profile, config);
 
       return {
         user: {
@@ -362,12 +447,14 @@ export function createOAuthService({
           remindersOptIn: Boolean(profile.reminders_opt_in),
           emailVerified: Boolean(account.email_verified_at),
           phoneVerified: Boolean(account.phone_verified_at),
+          ...avatarFields,
           lastLoginAt: account.last_login_at,
           createdAt: account.created_at,
         },
         tokens,
         isNewAccount,
         nextPath: sanitizeOAuthNextPath(stored.nextPath),
+        returnOrigin: resolveAllowedReturnOrigin(stored.returnOrigin, config),
       };
     } catch (err) {
       if (!committed) {

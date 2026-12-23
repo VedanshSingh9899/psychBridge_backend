@@ -84,6 +84,21 @@ export function createLocalStorageProvider({ rootDir, bucketName = 'local-kyc-va
     };
   }
 
+  async function putBuffer({ objectKey, buffer }) {
+    await ensureBaseDirs();
+    const cleanKey = String(objectKey || '').replace(/^\/+/, '');
+    const targetPath = safeJoin(baseDir, cleanKey);
+    await fsPromises.mkdir(path.dirname(targetPath), { recursive: true });
+    await fsPromises.writeFile(targetPath, buffer);
+    return {
+      provider: 'local',
+      bucket: bucketName,
+      objectKey: cleanKey,
+      kmsKeyId: null,
+      absolutePath: targetPath,
+    };
+  }
+
   /**
    * Writes or refreshes a practitioner summary receipt file inside their folder
    * (called on final submission — stores NO raw secrets or passwords).
@@ -130,6 +145,7 @@ export function createLocalStorageProvider({ rootDir, bucketName = 'local-kyc-va
     vaultDir,
     ensureBaseDirs,
     putFromLocalFile,
+    putBuffer,
     writeFolderSummary,
     getReadStream,
     deleteObject,

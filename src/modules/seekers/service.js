@@ -15,12 +15,14 @@ import {
   timingSafeEqualHex,
 } from '../../utils/crypto.js';
 import { createOtpDeliveryService } from '../../services/notifications/otpDelivery.service.js';
+import { createStorageProvider } from '../../services/storage/index.js';
 import { createRefreshTokenPair, revokeJti } from '../professionals/tokens.js';
 import {
   httpError,
   normalizeIndianPhone,
   validateOtpCode,
 } from '../professionals/validators.js';
+import { buildSeekerAvatarFields } from '../oauth/avatarSync.js';
 import {
   assertSeekerOnlyRoleParam,
   isGoogleOAuthConfigured,
@@ -154,6 +156,7 @@ export function sanitizeDisplayAlias(raw, fallback = null) {
 export function createSeekersService({
   pool,
   kv,
+  storage = null,
   config = env,
   fetchImpl = globalThis.fetch,
   otpDelivery = null,
@@ -163,7 +166,15 @@ export function createSeekersService({
   const otpMaxSendsPerHour = Math.max(1, Number(config.OTP_MAX_SENDS_PER_HOUR) || 5);
   const otpCooldownSec = Math.max(0, Number(config.OTP_RESEND_COOLDOWN_SEC) || 30);
   const deliverySvc = otpDelivery || createOtpDeliveryService(config, { fetchImpl });
-  const oauthService = createOAuthService({ pool, kv, config, fetchImpl });
+  const oauthService = createOAuthService({ pool, kv, storage, config, fetchImpl });
+  let resolvedStorage = storage;
+
+  function getStorageProvider() {
+    if (!resolvedStorage) {
+      resolvedStorage = createStorageProvider(config);
+    }
+    return resolvedStorage;
+  }
 
   async function writeAudit(db, {
     actorId = null,
@@ -648,6 +659,7 @@ export function createSeekersService({
           remindersOptIn: Boolean(profile.reminders_opt_in),
           emailVerified: Boolean(account.email_verified_at),
           phoneVerified: Boolean(account.phone_verified_at),
+          ...buildSeekerAvatarFields(profile, config),
           lastLoginAt: account.last_login_at,
           createdAt: account.created_at,
         },
@@ -1099,6 +1111,7 @@ export function createSeekersService({
           remindersOptIn: Boolean(profile.reminders_opt_in),
           emailVerified: Boolean(account.email_verified_at),
           phoneVerified: Boolean(account.phone_verified_at),
+          ...buildSeekerAvatarFields(profile, config),
           lastLoginAt: account.last_login_at,
           createdAt: account.created_at,
         },
@@ -1138,7 +1151,8 @@ export function createSeekersService({
     const res = await pool.query(
       `SELECT a.id, a.primary_role, a.email, a.auth_provider, a.status,
               a.phone_e164, a.phone_verified_at, a.email_verified_at, a.last_login_at, a.created_at,
-              p.display_alias, p.preferred_languages, p.gender_pref, p.reminders_opt_in
+              p.display_alias, p.preferred_languages, p.gender_pref, p.reminders_opt_in,
+              p.avatar_storage_provider, p.avatar_object_key, p.avatar_sha256
        FROM accounts a
        LEFT JOIN seeker_profiles p ON p.account_id = a.id
        WHERE a.id = $1 AND a.primary_role = 'seeker'`,
@@ -1163,6 +1177,8 @@ export function createSeekersService({
       [accountId],
     );
 
+    const avatarFields = buildSeekerAvatarFields(r, config);
+
     return {
       accountId: r.id,
       role: 'seeker',
@@ -1177,6 +1193,7 @@ export function createSeekersService({
       remindersOptIn: Boolean(r.reminders_opt_in),
       emailVerified: Boolean(r.email_verified_at),
       phoneVerified: Boolean(r.phone_verified_at),
+      ...avatarFields,
       lastLoginAt: r.last_login_at,
       createdAt: r.created_at,
       recentSessions: (sessionsRes.rows || []).map((row) => ({
@@ -1190,6 +1207,41 @@ export function createSeekersService({
         endedAt: row.ended_at || null,
         createdAt: row.created_at,
       })),
+    };
+  }
+
+  async function getMyAvatarMeta(accountId) {
+    const res = await pool.query(
+      `SELECT p.avatar_object_key, p.avatar_mime_type, p.avatar_size_bytes, p.avatar_sha256
+       FROM accounts a
+       JOIN seeker_profiles p ON p.account_id = a.id
+       WHERE a.id = $1 AND a.primary_role = 'seeker' AND a.status = 'active'`,
+      [accountId],
+    );
+    const row = res.rows[0];
+    if (!row?.avatar_object_key) {
+      throw httpError(404, 'AVATAR_NOT_FOUND', 'Profile picture not found.');
+    }
+    const allowedMimes = new Set(['image/webp', 'image/jpeg', 'image/png']);
+    const mimeType = allowedMimes.has(row.avatar_mime_type) ? row.avatar_mime_type : 'image/webp';
+    const etag = row.avatar_sha256 ? `"${String(row.avatar_sha256).trim()}"` : null;
+    return {
+      objectKey: row.avatar_object_key,
+      mimeType,
+      sizeBytes: row.avatar_size_bytes || null,
+      etag,
+    };
+  }
+
+  async function openMyAvatarStream(accountId) {
+    const meta = await getMyAvatarMeta(accountId);
+    const storageProvider = getStorageProvider();
+    const { stream, sizeBytes } = await storageProvider.getReadStream(meta.objectKey);
+    return {
+      stream,
+      mimeType: meta.mimeType,
+      sizeBytes: sizeBytes || meta.sizeBytes,
+      etag: meta.etag,
     };
   }
 
@@ -1382,6 +1434,8 @@ export function createSeekersService({
     sendLoginOtp,
     verifyLoginOtp,
     getMe,
+    getMyAvatarMeta,
+    openMyAvatarStream,
     updateProfile,
     refreshSession,
     logoutSession,

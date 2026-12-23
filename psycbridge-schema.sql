@@ -95,7 +95,7 @@ CREATE TABLE IF NOT EXISTS otp_verifications (
   id                  UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   account_id          UUID REFERENCES accounts(id) ON DELETE CASCADE,
   channel             VARCHAR(10) NOT NULL CHECK (channel IN ('email', 'phone')),
-  purpose             VARCHAR(24) NOT NULL CHECK (purpose IN ('register_email', 'register_phone', 'login')),
+  purpose             VARCHAR(24) NOT NULL CHECK (purpose IN ('register_email', 'register_phone', 'login', 'password_reset')),
   target_sha256       CHAR(64) NOT NULL,
   target_masked       VARCHAR(120) NOT NULL,
   otp_hmac            CHAR(64) NOT NULL,
@@ -170,15 +170,26 @@ CREATE TRIGGER trg_seeker_devices_updated_at
   FOR EACH ROW EXECUTE FUNCTION set_row_updated_at();
 
 CREATE TABLE IF NOT EXISTS seeker_profiles (
-  account_id             UUID PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
-  display_alias          VARCHAR(32) NOT NULL,
-  preferred_languages    TEXT[] NOT NULL DEFAULT ARRAY['hi', 'en'],
-  gender_pref            VARCHAR(20)
-                         CHECK (gender_pref IS NULL OR gender_pref IN ('any', 'female', 'male', 'nonbinary')),
-  reminders_opt_in       BOOLEAN NOT NULL DEFAULT FALSE,
-  data_wipe_requested_at TIMESTAMPTZ,
-  created_at             TIMESTAMPTZ NOT NULL DEFAULT now(),
-  updated_at             TIMESTAMPTZ NOT NULL DEFAULT now()
+  account_id              UUID PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+  display_alias           VARCHAR(32) NOT NULL,
+  avatar_storage_provider VARCHAR(16)
+                          CHECK (avatar_storage_provider IS NULL OR avatar_storage_provider IN ('local', 's3', 'gcs')),
+  avatar_storage_bucket   VARCHAR(80),
+  avatar_object_key       VARCHAR(255),
+  avatar_mime_type        VARCHAR(64)
+                          CHECK (avatar_mime_type IS NULL OR avatar_mime_type IN ('image/jpeg', 'image/png', 'image/webp')),
+  avatar_size_bytes       INT
+                          CHECK (avatar_size_bytes IS NULL OR (avatar_size_bytes > 0 AND avatar_size_bytes <= 2097152)),
+  avatar_sha256           CHAR(64),
+  avatar_source_url       VARCHAR(1024),
+  avatar_updated_at       TIMESTAMPTZ,
+  preferred_languages     TEXT[] NOT NULL DEFAULT ARRAY['hi', 'en'],
+  gender_pref             VARCHAR(20)
+                          CHECK (gender_pref IS NULL OR gender_pref IN ('any', 'female', 'male', 'nonbinary')),
+  reminders_opt_in        BOOLEAN NOT NULL DEFAULT FALSE,
+  data_wipe_requested_at  TIMESTAMPTZ,
+  created_at              TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at              TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
 DROP TRIGGER IF EXISTS trg_seeker_profiles_updated_at ON seeker_profiles;
@@ -972,6 +983,45 @@ BEGIN
   ALTER TABLE talk_sessions
     ADD CONSTRAINT talk_sessions_session_kind_check
     CHECK (session_kind IN ('free_talk_now', 'followup_paid', 'pro_bono', 'talk_anonymously_paid'));
+
+  -- Ensure otp_verifications purpose allows password_reset
+  ALTER TABLE otp_verifications DROP CONSTRAINT IF EXISTS otp_verifications_purpose_check;
+  ALTER TABLE otp_verifications
+    ADD CONSTRAINT otp_verifications_purpose_check
+    CHECK (purpose IN ('register_email', 'register_phone', 'login', 'password_reset'));
+
+  -- seeker_profiles OAuth profile picture (bucket-backed storage metadata)
+  ALTER TABLE seeker_profiles
+    ADD COLUMN IF NOT EXISTS avatar_storage_provider VARCHAR(16);
+  ALTER TABLE seeker_profiles
+    ADD COLUMN IF NOT EXISTS avatar_storage_bucket VARCHAR(80);
+  ALTER TABLE seeker_profiles
+    ADD COLUMN IF NOT EXISTS avatar_object_key VARCHAR(255);
+  ALTER TABLE seeker_profiles
+    ADD COLUMN IF NOT EXISTS avatar_mime_type VARCHAR(64);
+  ALTER TABLE seeker_profiles
+    ADD COLUMN IF NOT EXISTS avatar_size_bytes INT;
+  ALTER TABLE seeker_profiles
+    ADD COLUMN IF NOT EXISTS avatar_sha256 CHAR(64);
+  ALTER TABLE seeker_profiles
+    ADD COLUMN IF NOT EXISTS avatar_source_url VARCHAR(1024);
+  ALTER TABLE seeker_profiles
+    ADD COLUMN IF NOT EXISTS avatar_updated_at TIMESTAMPTZ;
+
+  ALTER TABLE seeker_profiles DROP CONSTRAINT IF EXISTS seeker_profiles_avatar_storage_provider_check;
+  ALTER TABLE seeker_profiles
+    ADD CONSTRAINT seeker_profiles_avatar_storage_provider_check
+    CHECK (avatar_storage_provider IS NULL OR avatar_storage_provider IN ('local', 's3', 'gcs'));
+
+  ALTER TABLE seeker_profiles DROP CONSTRAINT IF EXISTS seeker_profiles_avatar_mime_type_check;
+  ALTER TABLE seeker_profiles
+    ADD CONSTRAINT seeker_profiles_avatar_mime_type_check
+    CHECK (avatar_mime_type IS NULL OR avatar_mime_type IN ('image/jpeg', 'image/png', 'image/webp'));
+
+  ALTER TABLE seeker_profiles DROP CONSTRAINT IF EXISTS seeker_profiles_avatar_size_bytes_check;
+  ALTER TABLE seeker_profiles
+    ADD CONSTRAINT seeker_profiles_avatar_size_bytes_check
+    CHECK (avatar_size_bytes IS NULL OR (avatar_size_bytes > 0 AND avatar_size_bytes <= 2097152));
 END $$;
 
 -- Indexes that depend on forward-migrated columns must run AFTER the DO $$ block

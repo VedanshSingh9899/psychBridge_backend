@@ -82,8 +82,16 @@ export function createS3StorageProvider({ accountId, endpoint, accessKeyId, secr
   });
   const stagingDir = incomingDir || path.join(os.tmpdir(), 'psycbridge-incoming');
 
-  async function putObject(key, body, contentType) {
-    await client.send(new PutObjectCommand({ Bucket: cleanBucket, Key: checkKey(key), Body: body, ContentType: contentType }));
+  async function putObject(key, body, contentType, cacheControl) {
+    await client.send(
+      new PutObjectCommand({
+        Bucket: cleanBucket,
+        Key: checkKey(key),
+        Body: body,
+        ContentType: contentType,
+        ...(cacheControl ? { CacheControl: cacheControl } : {}),
+      }),
+    );
   }
 
   async function getText(key) {
@@ -136,6 +144,12 @@ export function createS3StorageProvider({ accountId, endpoint, accessKeyId, secr
       }
 
       return { provider: 's3', bucket: cleanBucket, objectKey, kmsKeyId: null };
+    },
+
+    async putBuffer({ objectKey, buffer, contentType = 'application/octet-stream', cacheControl }) {
+      const cleanKey = checkKey(objectKey);
+      await putObject(cleanKey, buffer, contentType, cacheControl);
+      return { provider: 's3', bucket: cleanBucket, objectKey: cleanKey, kmsKeyId: null };
     },
 
     async writeFolderSummary({ folderName, summary }) {

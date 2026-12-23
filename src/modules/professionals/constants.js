@@ -216,7 +216,7 @@ export const THERAPEUTIC_APPROACHES = new Set([
   'Family Systems',
 ]);
 
-export const OTP_PURPOSES = new Set(['register_phone', 'register_email', 'login']);
+export const OTP_PURPOSES = new Set(['register_phone', 'register_email', 'login', 'password_reset']);
 
 export function resolveStatutoryGroup(category, isStudent) {
   if (isStudent) return 'STUDENT_SUPERVISED';

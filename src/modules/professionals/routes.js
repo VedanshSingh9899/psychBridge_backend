@@ -257,7 +257,71 @@ export function createProfessionalsRouter(deps = {}) {
     }),
   );
 
-  // ---- Temporary Login ID (PB-PROV-XXXXXX) / Mobile / Email OTP Sign-In ----
+  // ---- Temporary Login ID (PB-PROV-XXXXXX) / Mobile / Email: Password (Default) & OTP Sign-In ----
+  router.post(
+    '/login/password',
+    authLimiter,
+    asyncHandler(async (req, res) => {
+      const { user, tokens } = await service.loginWithPassword(req.body, requestMeta(req));
+      const csrfToken = setSessionCookies(res, tokens, config);
+      return res.json({
+        success: true,
+        data: {
+          user,
+          tokens: {
+            accessToken: tokens.accessToken,
+            refreshToken: tokens.refreshToken,
+          },
+          csrfToken,
+        },
+      });
+    }),
+  );
+
+  // ---- Forgot / First-Time Set Password via Redis OTP Verification ----
+  router.post(
+    '/password/forgot/send-otp',
+    otpLimiter,
+    asyncHandler(async (req, res) => {
+      const data = await service.sendForgotPasswordOtp(req.body, requestMeta(req));
+      return res.json({ success: true, data });
+    }),
+  );
+
+  router.post(
+    '/password/forgot/verify-otp',
+    authLimiter,
+    asyncHandler(async (req, res) => {
+      const data = await service.verifyForgotPasswordOtp(req.body, requestMeta(req));
+      return res.json({ success: true, data });
+    }),
+  );
+
+  router.post(
+    '/password/forgot/complete',
+    authLimiter,
+    asyncHandler(async (req, res) => {
+      const { passwordSet, hadPassword, user, tokens } = await service.completeForgotPassword(
+        req.body,
+        requestMeta(req),
+      );
+      const csrfToken = setSessionCookies(res, tokens, config);
+      return res.json({
+        success: true,
+        data: {
+          passwordSet,
+          hadPassword,
+          user,
+          tokens: {
+            accessToken: tokens.accessToken,
+            refreshToken: tokens.refreshToken,
+          },
+          csrfToken,
+        },
+      });
+    }),
+  );
+
   router.post(
     '/login/send-otp',
     otpLimiter,
@@ -341,6 +405,17 @@ export function createProfessionalsRouter(deps = {}) {
     csrfGuard,
     asyncHandler(async (req, res) => {
       const data = await service.updateAvailability(req.actor.accountId, req.body, requestMeta(req));
+      return res.json({ success: true, data });
+    }),
+  );
+
+  router.post(
+    '/me/password',
+    writeLimiter,
+    requireSession,
+    csrfGuard,
+    asyncHandler(async (req, res) => {
+      const data = await service.setMyPassword(req.actor, req.body, requestMeta(req));
       return res.json({ success: true, data });
     }),
   );

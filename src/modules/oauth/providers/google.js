@@ -9,6 +9,7 @@ import env from '../../../config/env.js';
 import { sha256Hex, timingSafeEqualHex } from '../../../utils/crypto.js';
 import logger from '../../../utils/logger.js';
 import { httpError, normalizeEmail } from '../../professionals/validators.js';
+import { sanitizeGooglePictureUrl } from '../avatarSync.js';
 import {
   getGoogleProviderReadiness,
   isGoogleOAuthConfigured,
@@ -299,12 +300,19 @@ export function createGoogleProvider({ config = env, fetchImpl = globalThis.fetc
       throw httpError(400, 'OAUTH_INVALID_SUBJECT', 'Google returned an invalid account identifier.');
     }
 
+    const rawPicture =
+      (typeof userinfo.picture === 'string' && userinfo.picture.trim()) ||
+      (typeof idTokenClaims?.picture === 'string' && idTokenClaims.picture.trim()) ||
+      null;
+    const picture = sanitizeGooglePictureUrl(rawPicture);
+
     return {
       provider: 'google',
       sub: googleSub,
       email,
       given_name: typeof userinfo.given_name === 'string' ? userinfo.given_name : null,
       name: typeof userinfo.name === 'string' ? userinfo.name : null,
+      picture,
     };
   }
 

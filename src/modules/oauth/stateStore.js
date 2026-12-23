@@ -21,6 +21,7 @@ export async function issueOAuthState({
   provider,
   stateTtlSec = 600,
   nextPath = '/seeker',
+  returnOrigin = null,
   deviceUuid = '',
   meta = {},
 }) {
@@ -46,6 +47,7 @@ export async function issueOAuthState({
     codeVerifier,
     nonce,
     nextPath,
+    returnOrigin: typeof returnOrigin === 'string' && returnOrigin ? returnOrigin : null,
     deviceHash,
     ipHash: meta.ipHash || null,
     createdAt: Date.now(),
@@ -61,6 +63,7 @@ export async function issueOAuthState({
     nonce,
     codeChallenge,
     nextPath,
+    returnOrigin: payload.returnOrigin,
   };
 }
 
@@ -84,9 +87,24 @@ export async function consumeAndVerifyOAuthState({
   }
 
   const key = oauthStateKey(provider, cleanState);
-  const rawStored = await kv.get(key);
-  // Single-use state: delete immediately even if verification fails (blocks replay)
-  await kv.del(key);
+  // Atomic single-use consume via Redis GETDEL (Redis 6.2+) to eliminate TOCTOU replay window,
+  // with transparent fallback to GET+DEL for older Redis or test mocks.
+  let rawStored;
+  if (typeof kv.getDel === 'function') {
+    try {
+      rawStored = await kv.getDel(key);
+    } catch (err) {
+      if (/unknown command/i.test(String(err?.message || ''))) {
+        rawStored = await kv.get(key);
+        await kv.del(key);
+      } else {
+        throw err;
+      }
+    }
+  } else {
+    rawStored = await kv.get(key);
+    await kv.del(key);
+  }
 
   if (!rawStored) {
     throw httpError(400, 'OAUTH_STATE_INVALID', 'OAuth session expired or already used. Please try again.');

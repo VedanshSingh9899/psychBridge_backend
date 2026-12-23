@@ -51,13 +51,42 @@ export function frontendBaseUrl(config = env) {
   return String(config.APP_PUBLIC_URL || 'http://localhost:3001').replace(/\/+$/, '');
 }
 
+/**
+ * Resolves a safe post-OAuth return origin strictly from the configured frontend
+ * origin allowlist (`APP_PUBLIC_URL` + `CORS_ALLOWED_ORIGINS`), allowing both
+ * apex (`https://psycbridge.com`) and `www` (`https://www.psycbridge.com`) to
+ * land back on the exact origin the user initiated sign-in from.
+ */
+export function resolveAllowedReturnOrigin(rawOriginOrReferer, config = env) {
+  const fallback = frontendBaseUrl(config);
+  if (!rawOriginOrReferer || typeof rawOriginOrReferer !== 'string') return fallback;
+
+  let candidate;
+  try {
+    candidate = new URL(rawOriginOrReferer.trim()).origin;
+  } catch {
+    return fallback;
+  }
+
+  const allowed = new Set([fallback]);
+  for (const item of config.CORS_ALLOWED_ORIGINS || []) {
+    try {
+      allowed.add(new URL(String(item).trim()).origin);
+    } catch {
+      // ignore malformed entry
+    }
+  }
+  return allowed.has(candidate) ? candidate : fallback;
+}
+
 export function mapOAuthErrorCode(err) {
   return OAUTH_ERROR_REDIRECT_CODES[err?.code] || 'oauth_failed';
 }
 
-export function buildOAuthErrorRedirectUrl(err, config = env) {
+export function buildOAuthErrorRedirectUrl(err, config = env, returnOrigin = null) {
   const code = mapOAuthErrorCode(err);
-  return `${frontendBaseUrl(config)}/login?oauth_error=${encodeURIComponent(code)}`;
+  const base = resolveAllowedReturnOrigin(returnOrigin, config);
+  return `${base}/login?oauth_error=${encodeURIComponent(code)}`;
 }
 
 /**
