@@ -1013,16 +1013,28 @@ export function createProfessionalsService({
       client.release();
     }
 
-    const jobResult = await enqueueDocJob(
-      {
-        documentId: inserted.id,
-        practitionerId: accountId,
-        docKind: cleanKind,
-        incomingPath: file.path,
-        replacedObjectKey,
-      },
-      { mode: config.KYC_WORKER_MODE, pool, storage, config },
-    );
+    // Run remote object storage (Cloudflare R2 / S3) uploads inline inside the API process
+    // holding the staged multer temp file: eliminates cross-container ENOENT and returns
+    // immediate `stored` / validation / storage error status on Step 5.
+    const effectiveWorkerMode = storage.provider === 's3' ? 'inline' : config.KYC_WORKER_MODE;
+
+    let jobResult;
+    try {
+      jobResult = await enqueueDocJob(
+        {
+          documentId: inserted.id,
+          practitionerId: accountId,
+          docKind: cleanKind,
+          incomingPath: file.path,
+          replacedObjectKey,
+        },
+        { mode: effectiveWorkerMode, pool, storage, config },
+      );
+    } catch (err) {
+      if (err?.statusCode) throw err;
+      const reason = String(err?.message || 'Cloud storage upload failed').slice(0, 200);
+      throw httpError(502, 'STORAGE_UPLOAD_FAILED', `Could not save document to secure storage: ${reason}`);
+    }
 
     if (jobResult.status === 'rejected_invalid_file') {
       throw httpError(400, 'INVALID_FILE_CONTENT', jobResult.error || 'Uploaded file failed security validation.');
@@ -1153,7 +1165,8 @@ export function createProfessionalsService({
         throw httpError(400, 'EMAIL_NOT_VERIFIED', 'Verify your email address via the 6-digit code or verification link before submitting.');
       }
 
-      // Check uploaded KYC document completeness
+      // Check uploaded KYC document completeness without blocking on healthy background worker processing,
+      // while explicitly rejecting missing or failed documents so broken uploads never slip through.
       const docsRes = await client.query(
         `SELECT id, doc_kind, storage_object_key, processing_status, sha256_checksum
          FROM practitioner_documents
@@ -1161,22 +1174,27 @@ export function createProfessionalsService({
         [accountId],
       );
       const docByKind = new Map(docsRes.rows.map((d) => [d.doc_kind, d]));
-      const processingDocs = requiredDocs.filter((k) => {
-        const d = docByKind.get(k);
-        return d && (d.processing_status === 'queued' || d.processing_status === 'processing');
-      });
-      if (processingDocs.length > 0) {
-        throw httpError(409, 'DOCUMENTS_STILL_PROCESSING', 'Some required documents are still being processed by the KYC worker. Retry in a moment.', {
-          processingDocuments: processingDocs,
-        });
+      const failedDocuments = requiredDocs.filter((k) => docByKind.get(k)?.processing_status === 'failed');
+      if (failedDocuments.length > 0) {
+        const firstErr = docByKind.get(failedDocuments[0])?.processing_error;
+        throw httpError(
+          400,
+          'DOCUMENT_PROCESSING_FAILED',
+          `Document storage failed for: ${failedDocuments.join(', ')}${firstErr ? ` (${firstErr})` : ''}. Remove and re-upload those documents before submitting.`,
+          {
+            failedDocuments,
+            statutoryGroup: clean.practice.statutoryGroup,
+          },
+        );
       }
-      const missingDocuments = requiredDocs.filter((k) => docByKind.get(k)?.processing_status !== 'stored');
+      const missingDocuments = requiredDocs.filter((k) => !docByKind.has(k));
       if (missingDocuments.length > 0) {
         throw httpError(400, 'MISSING_DOCUMENTS', `Upload all required documents before submitting: ${missingDocuments.join(', ')}.`, {
           missingDocuments,
           statutoryGroup: clean.practice.statutoryGroup,
         });
       }
+      const pendingProcessingDocuments = requiredDocs.filter((k) => docByKind.get(k)?.processing_status !== 'stored');
 
       // Check cross-account license collision
       if (clean.practice.licenseNo) {
@@ -1406,6 +1424,7 @@ export function createProfessionalsService({
           provisionalCode: codes.provisionalCode,
           statutoryGroup: clean.practice.statutoryGroup,
           emailVerified: Boolean(acc.email_verified_at),
+          pendingProcessingDocuments,
         },
         meta,
       });
@@ -1428,6 +1447,7 @@ export function createProfessionalsService({
         emailVerified: Boolean(acc.email_verified_at),
         phoneVerified: Boolean(acc.phone_verified_at),
         capabilities: capabilitiesForStage('submitted'),
+        pendingProcessingDocuments,
         loginHint: `Use Temporary Login ID "${codes.provisionalCode}", your verified email, or your mobile number with OTP to sign in.`,
       };
 
@@ -1465,8 +1485,8 @@ export function createProfessionalsService({
       client.release();
     }
 
-    // Best-effort folder summary manifest (local vault) & email confirmation
-    if (typeof storage.writeFolderSummary === 'function' && storage.provider === 'local') {
+    // Best-effort folder summary manifest (local vault / R2 bucket) & email confirmation
+    if (typeof storage.writeFolderSummary === 'function') {
       await storage.writeFolderSummary({ folderName, summary: folderSummaryPayload }).catch(() => {});
     }
     if (typeof otpDelivery.sendApplicationSubmittedEmail === 'function') {

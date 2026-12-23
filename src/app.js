@@ -137,6 +137,9 @@ app.use((err, req, res, _next) => {
     }
     const status = err.statusCode || err.status || 500;
     const isServerErr = status >= 500;
+    if (isServerErr) {
+      logger.error(`[app] ${req.method} ${req.originalUrl} -> ${status} (${err.code || 'INTERNAL_ERROR'}): ${err.message}\n${err.stack || ''}`);
+    }
     return res.status(status).json({
       success: false,
       error: {

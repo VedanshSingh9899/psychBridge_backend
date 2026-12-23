@@ -816,15 +816,9 @@ CREATE TABLE IF NOT EXISTS consultation_bookings (
   CONSTRAINT chk_booking_window CHECK (scheduled_end_at > scheduled_start_at)
 );
 
-CREATE INDEX IF NOT EXISTS idx_bookings_practitioner_time
-  ON consultation_bookings(practitioner_id, scheduled_start_at)
-  WHERE status IN ('pending_payment', 'requested', 'confirmed');
 CREATE INDEX IF NOT EXISTS idx_bookings_seeker
   ON consultation_bookings(seeker_account_id, created_at DESC)
   WHERE seeker_account_id IS NOT NULL;
-CREATE INDEX IF NOT EXISTS idx_bookings_video_room
-  ON consultation_bookings(video_room_id)
-  WHERE video_room_id IS NOT NULL;
 
 DROP TRIGGER IF EXISTS trg_bookings_updated_at ON consultation_bookings;
 CREATE TRIGGER trg_bookings_updated_at
@@ -880,13 +874,28 @@ CREATE TRIGGER trg_payment_orders_updated_at
 -- Idempotent forward-migration upgrades for existing databases
 DO $$
 BEGIN
-  -- practitioner_profiles tier & service modes
+  -- practitioner_profiles tier, service modes & consultation_mode constraint upgrade
   ALTER TABLE practitioner_profiles
     ADD COLUMN IF NOT EXISTS practitioner_tier VARCHAR(24) NOT NULL DEFAULT 'psychologist';
   ALTER TABLE practitioner_profiles
     ADD COLUMN IF NOT EXISTS service_modes TEXT[] NOT NULL DEFAULT ARRAY['online'];
   ALTER TABLE practitioner_profiles
     ADD COLUMN IF NOT EXISTS at_home_surcharge_inr INT NOT NULL DEFAULT 1000;
+
+  ALTER TABLE practitioner_profiles DROP CONSTRAINT IF EXISTS practitioner_profiles_consultation_mode_check;
+  ALTER TABLE practitioner_profiles
+    ADD CONSTRAINT practitioner_profiles_consultation_mode_check
+    CHECK (consultation_mode IN ('online_chat_audio', 'online_video', 'in_person', 'hybrid', 'online', 'offline', 'at_home'));
+
+  ALTER TABLE practitioner_profiles DROP CONSTRAINT IF EXISTS practitioner_profiles_practitioner_tier_check;
+  ALTER TABLE practitioner_profiles
+    ADD CONSTRAINT practitioner_profiles_practitioner_tier_check
+    CHECK (practitioner_tier IN ('psychologist', 'psychologist_gold'));
+
+  ALTER TABLE practitioner_profiles DROP CONSTRAINT IF EXISTS practitioner_profiles_at_home_surcharge_inr_check;
+  ALTER TABLE practitioner_profiles
+    ADD CONSTRAINT practitioner_profiles_at_home_surcharge_inr_check
+    CHECK (at_home_surcharge_inr BETWEEN 0 AND 15000);
 
   -- consultation_bookings service modes, tiers, internal video call & payment links
   ALTER TABLE consultation_bookings
@@ -964,5 +973,13 @@ BEGIN
     ADD CONSTRAINT talk_sessions_session_kind_check
     CHECK (session_kind IN ('free_talk_now', 'followup_paid', 'pro_bono', 'talk_anonymously_paid'));
 END $$;
+
+-- Indexes that depend on forward-migrated columns must run AFTER the DO $$ block
+CREATE INDEX IF NOT EXISTS idx_bookings_practitioner_time
+  ON consultation_bookings(practitioner_id, scheduled_start_at)
+  WHERE status IN ('pending_payment', 'requested', 'confirmed');
+CREATE INDEX IF NOT EXISTS idx_bookings_video_room
+  ON consultation_bookings(video_room_id)
+  WHERE video_room_id IS NOT NULL;
 
 COMMIT;

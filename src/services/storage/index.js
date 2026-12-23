@@ -9,6 +9,7 @@ export function createStorageProvider(config = env) {
   if (provider === 'r2' || provider === 's3') {
     return createS3StorageProvider({
       accountId: config.R2_ACCOUNT_ID,
+      endpoint: config.R2_ENDPOINT,
       accessKeyId: config.R2_ACCESS_KEY_ID,
       secretAccessKey: config.R2_SECRET_ACCESS_KEY,
       bucket: config.R2_BUCKET,

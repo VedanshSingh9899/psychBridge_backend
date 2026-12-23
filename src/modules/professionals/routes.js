@@ -9,6 +9,7 @@ import { getPool } from '../../core/pgManager.js';
 import redisClient from '../../db/redis.js';
 import { createOtpDeliveryService } from '../../services/notifications/otpDelivery.service.js';
 import { createStorageProvider } from '../../services/storage/index.js';
+import logger from '../../utils/logger.js';
 import { enqueueKycDocumentJob } from '../../worker/workers/kycDocument.worker.js';
 import {
   createCsrfGuard,
@@ -365,20 +366,24 @@ export function createProfessionalsRouter(deps = {}) {
   );
 
   // Scoped structured JSON error serializer (never leaks stack traces)
-  router.use((err, _req, res, _next) => {
+  router.use((err, req, res, _next) => {
     if (err?.name === 'MulterError') {
       const message = err.code === 'LIMIT_FILE_SIZE' ? 'Uploaded file exceeds the 5 MB limit.' : err.message;
       return res.status(400).json({ success: false, error: { code: err.code || 'UPLOAD_ERROR', message } });
     }
     const status = err?.statusCode || err?.status || 500;
     const isServerErr = status >= 500;
+    if (isServerErr) {
+      logger.error(`[professionals] ${req.method} ${req.originalUrl} -> ${status} (${err?.code || 'INTERNAL_ERROR'}): ${err?.message}\n${err?.stack || ''}`);
+    }
     return res.status(status).json({
       success: false,
       error: {
         code: err?.code || (isServerErr ? 'INTERNAL_ERROR' : 'BAD_REQUEST'),
-        message: isServerErr && config.NODE_ENV === 'production' ? 'An unexpected server error occurred.' : err.message,
+        message: isServerErr && config.NODE_ENV === 'production' && !err?.statusCode ? 'An unexpected server error occurred.' : err.message,
         ...(err?.fields ? { fields: err.fields } : {}),
         ...(err?.missingDocuments ? { missingDocuments: err.missingDocuments } : {}),
+        ...(err?.failedDocuments ? { failedDocuments: err.failedDocuments } : {}),
         ...(err?.processingDocuments ? { processingDocuments: err.processingDocuments } : {}),
         ...(err?.attemptsRemaining !== undefined ? { attemptsRemaining: err.attemptsRemaining } : {}),
         ...(err?.retryAfterSec !== undefined ? { retryAfterSec: err.retryAfterSec } : {}),

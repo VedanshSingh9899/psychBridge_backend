@@ -58,6 +58,7 @@ async function markRejected(pool, { documentId, practitionerId, reason }) {
 export async function processKycDocumentJob(jobData, deps = {}) {
   const pool = deps.pool || getPool();
   const storage = deps.storage || createStorageProvider(deps.config || env);
+  const isFinalAttempt = deps.isFinalAttempt ?? true;
   const { documentId, practitionerId, docKind, incomingPath, replacedObjectKey = null } = jobData;
 
   try {
@@ -176,7 +177,15 @@ export async function processKycDocumentJob(jobData, deps = {}) {
       document: updated.rows[0],
     };
   } catch (err) {
-    await safeUnlink(incomingPath);
+    const errDetail = err?.code && !String(err.message || '').includes(String(err.code))
+      ? `${err.code}: ${err.message || 'Processing failed'}`
+      : String(err?.message || 'Processing failed');
+    logger.error(
+      `[kyc-worker] failed processing doc=${documentId} kind=${docKind} provider=${storage.provider} finalAttempt=${isFinalAttempt}: ${errDetail}`,
+    );
+    if (isFinalAttempt) {
+      await safeUnlink(incomingPath);
+    }
     try {
       await pool.query(
         `UPDATE practitioner_documents
@@ -184,7 +193,7 @@ export async function processKycDocumentJob(jobData, deps = {}) {
              processing_error = $2,
              processed_at = now()
          WHERE id = $1`,
-        [documentId, String(err.message || 'Processing failed').slice(0, 250)],
+        [documentId, errDetail.slice(0, 250)],
       );
     } catch {
       // ignore secondary DB failure
@@ -227,7 +236,9 @@ class KycDocumentWorker extends BaseWorker {
   }
 
   async processJob(job) {
-    return processKycDocumentJob(job.data);
+    const maxAttempts = Number(job?.opts?.attempts || 1);
+    const isFinalAttempt = Number(job?.attemptsMade || 0) + 1 >= maxAttempts;
+    return processKycDocumentJob(job.data, { isFinalAttempt });
   }
 }
 
