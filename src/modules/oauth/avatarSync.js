@@ -6,11 +6,18 @@
 // - Sharp 256x256 WebP re-encoding (strips all EXIF/GPS metadata for DPDP privacy)
 // - Content-addressed object key under `avatars/seekers/<accountId>/<sha256>.webp`
 
-import sharp from 'sharp';
 import env from '../../config/env.js';
 import { sha256Hex } from '../../utils/crypto.js';
 import logger from '../../utils/logger.js';
 import { resolveApiBaseUrl } from './config.js';
+
+let sharpPromise = null;
+async function getSharp() {
+  if (!sharpPromise) {
+    sharpPromise = import('sharp').then((m) => m.default || m);
+  }
+  return sharpPromise;
+}
 
 export const MAX_AVATAR_BYTES = 2 * 1024 * 1024; // 2 MB
 const AVATAR_FETCH_TIMEOUT_MS = 5_000;
@@ -182,6 +189,7 @@ export async function fetchAndProcessGoogleAvatar(
 
   // Re-encode with sharp: strips EXIF/GPS metadata, neutralizes polyglot payloads,
   // and normalizes size/format to compact 256x256 WebP.
+  const sharp = await getSharp();
   const processedBuffer = await sharp(rawBuffer, { failOn: 'error', limitInputPixels: 16_000_000 })
     .rotate()
     .resize(256, 256, { fit: 'cover', withoutEnlargement: true })

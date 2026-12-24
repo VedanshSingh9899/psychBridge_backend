@@ -6,13 +6,14 @@
 import fsPromises from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import {
-  DeleteObjectCommand,
-  GetObjectCommand,
-  ListObjectsV2Command,
-  PutObjectCommand,
-  S3Client,
-} from '@aws-sdk/client-s3';
+
+let s3SdkPromise = null;
+function loadS3Sdk() {
+  if (!s3SdkPromise) {
+    s3SdkPromise = import('@aws-sdk/client-s3');
+  }
+  return s3SdkPromise;
+}
 
 function notFound() {
   return Object.assign(new Error('Stored document not found'), { statusCode: 404, code: 'FILE_NOT_FOUND' });
@@ -72,19 +73,32 @@ export function createS3StorageProvider({ accountId, endpoint, accessKeyId, secr
   // forcePathStyle: true is REQUIRED for Cloudflare R2 so the SDK sends
   // https://<accountId>.r2.cloudflarestorage.com/<bucket>/<key> instead of
   // https://<bucket>.<accountId>.r2.cloudflarestorage.com/<key> (which fails R2 TLS).
-  const client = new S3Client({
-    region: 'auto',
-    endpoint: resolvedEndpoint,
-    forcePathStyle: true,
-    credentials: { accessKeyId: cleanAccessKeyId, secretAccessKey: cleanSecretAccessKey },
-    requestChecksumCalculation: 'WHEN_REQUIRED',
-    responseChecksumValidation: 'WHEN_REQUIRED',
-  });
+  // Lazily instantiate S3Client on first storage operation so API cold starts don't
+  // pay the ~500ms-5s AWS SDK parse cost before serving health & auth requests.
+  let clientPromise = null;
+  async function getClientAndSdk() {
+    const sdk = await loadS3Sdk();
+    if (!clientPromise) {
+      clientPromise = Promise.resolve(
+        new sdk.S3Client({
+          region: 'auto',
+          endpoint: resolvedEndpoint,
+          forcePathStyle: true,
+          credentials: { accessKeyId: cleanAccessKeyId, secretAccessKey: cleanSecretAccessKey },
+          requestChecksumCalculation: 'WHEN_REQUIRED',
+          responseChecksumValidation: 'WHEN_REQUIRED',
+        }),
+      );
+    }
+    const client = await clientPromise;
+    return { client, sdk };
+  }
   const stagingDir = incomingDir || path.join(os.tmpdir(), 'psycbridge-incoming');
 
   async function putObject(key, body, contentType, cacheControl) {
+    const { client, sdk } = await getClientAndSdk();
     await client.send(
-      new PutObjectCommand({
+      new sdk.PutObjectCommand({
         Bucket: cleanBucket,
         Key: checkKey(key),
         Body: body,
@@ -96,7 +110,8 @@ export function createS3StorageProvider({ accountId, endpoint, accessKeyId, secr
 
   async function getText(key) {
     try {
-      const res = await client.send(new GetObjectCommand({ Bucket: cleanBucket, Key: checkKey(key) }));
+      const { client, sdk } = await getClientAndSdk();
+      const res = await client.send(new sdk.GetObjectCommand({ Bucket: cleanBucket, Key: checkKey(key) }));
       return await res.Body.transformToString();
     } catch (err) {
       if (isNotFoundError(err)) return null;
@@ -160,7 +175,8 @@ export function createS3StorageProvider({ accountId, endpoint, accessKeyId, secr
 
     async getReadStream(objectKey) {
       try {
-        const res = await client.send(new GetObjectCommand({ Bucket: cleanBucket, Key: checkKey(objectKey) }));
+        const { client, sdk } = await getClientAndSdk();
+        const res = await client.send(new sdk.GetObjectCommand({ Bucket: cleanBucket, Key: checkKey(objectKey) }));
         return { stream: res.Body, sizeBytes: Number(res.ContentLength || 0) };
       } catch (err) {
         if (isNotFoundError(err)) throw notFound();
@@ -170,15 +186,17 @@ export function createS3StorageProvider({ accountId, endpoint, accessKeyId, secr
 
     async deleteObject(objectKey) {
       if (!objectKey) return;
-      await client.send(new DeleteObjectCommand({ Bucket: cleanBucket, Key: checkKey(objectKey) }));
+      const { client, sdk } = await getClientAndSdk();
+      await client.send(new sdk.DeleteObjectCommand({ Bucket: cleanBucket, Key: checkKey(objectKey) }));
     },
 
     async deletePractitionerFolder(folderName) {
       if (!folderName) return;
+      const { client, sdk } = await getClientAndSdk();
       const prefix = `vault/${checkKey(folderName)}/`;
-      const list = await client.send(new ListObjectsV2Command({ Bucket: cleanBucket, Prefix: prefix }));
+      const list = await client.send(new sdk.ListObjectsV2Command({ Bucket: cleanBucket, Prefix: prefix }));
       for (const obj of list.Contents || []) {
-        await client.send(new DeleteObjectCommand({ Bucket: cleanBucket, Key: obj.Key }));
+        await client.send(new sdk.DeleteObjectCommand({ Bucket: cleanBucket, Key: obj.Key }));
       }
     },
   };

@@ -19,7 +19,7 @@ export function otpTemplate(username, otp) {
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Email Verification - Takshshila</title>
+<title>Email Verification - psycBridge</title>
 
 <style>
 *{
@@ -44,7 +44,7 @@ box-shadow:0 4px 12px rgba(0,0,0,.1);
 }
 
 .header{
-background:linear-gradient(135deg,#1bb9f8,#d7fd4f);
+background:linear-gradient(135deg,#584787,#7B68AE);
 padding:25px;
 text-align:center;
 color:white;
@@ -107,7 +107,7 @@ color:#666;
 <div class="email-container">
 
 <div class="header">
-Takshshila
+psycBridge
 </div>
 
 <div class="content">
@@ -133,17 +133,17 @@ If you did not request this email, simply ignore it.
 </p>
 
 <div class="contact">
-Email: support@takshshila.com
+Email: support@psycbridge.in
 </div>
 
-<p>Takshshila Team</p>
+<p>psycBridge Team</p>
 
 </div>
 
 </div>
 
 <div class="footer">
-© 2026 Takshshila. All rights reserved.
+© 2026 psycBridge. All rights reserved.
 </div>
 
 </div>

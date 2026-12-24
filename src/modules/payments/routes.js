@@ -18,6 +18,7 @@ import {
 import { parseCookies } from '../professionals/tokens.js';
 import { httpError } from '../professionals/validators.js';
 import { SEEKER_COOKIES, tryExtractSeekerAccountId } from '../seekers/tokens.js';
+import { sendConditionalJson } from '../seekers/etag.js';
 import { createBookingsService } from '../bookings/service.js';
 import { createPaymentGateway } from './gateway.js';
 import { createPaymentsService } from './service.js';
@@ -88,8 +89,9 @@ export function createPaymentsRouter(deps = {}) {
   const payLimiter = createScopedRateLimiter({ kv, bucket: 'payments-write', max: 60, windowSec: 600, failClosed: false });
 
   // Public payment gateway config + Talk Anonymously pricing plans (ZERO secrets)
-  router.get('/config', (_req, res) => {
-    return res.json({ success: true, data: service.getConfig() });
+  router.get('/config', (req, res) => {
+    const data = service.getConfig();
+    return sendConditionalJson(req, res, { success: true, data }, { hashSource: data, visibility: 'public' });
   });
 
   // Create server-priced payment order for session_booking OR talk_anonymously

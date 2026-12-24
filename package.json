@@ -1,7 +1,7 @@
 {
   "name": "psycbridge-backend",
   "version": "0.1.0",
-  "description": "psycBridge Phase 1 backend - Talk Now only, no payments. See README.md",
+  "description": "psycBridge backend API — Talk Now, Bookings, Payments, Practitioner Onboarding & Admin Console",
   "type": "module",
   "main": "src/index.js",
   "scripts": {

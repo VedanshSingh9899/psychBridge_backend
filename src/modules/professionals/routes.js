@@ -11,6 +11,7 @@ import { createOtpDeliveryService } from '../../services/notifications/otpDelive
 import { createStorageProvider } from '../../services/storage/index.js';
 import logger from '../../utils/logger.js';
 import { enqueueKycDocumentJob } from '../../worker/workers/kycDocument.worker.js';
+import { sendConditionalJson } from '../seekers/etag.js';
 import {
   createCsrfGuard,
   createKycUploadMiddleware,
@@ -107,7 +108,12 @@ export function createProfessionalsRouter(deps = {}) {
     asyncHandler(async (req, res) => {
       const data = await service.getDraft(req.actor.accountId);
       const csrfToken = ensureCsrfCookie(req, res, config);
-      return res.json({ success: true, data: { ...data, ...(csrfToken ? { csrfToken } : {}) } });
+      return sendConditionalJson(
+        req,
+        res,
+        { success: true, data: { ...data, ...(csrfToken ? { csrfToken } : {}) } },
+        { hashSource: data, visibility: 'private' },
+      );
     }),
   );
 
@@ -394,7 +400,12 @@ export function createProfessionalsRouter(deps = {}) {
     asyncHandler(async (req, res) => {
       const data = await service.getMe(req.actor.accountId);
       const csrfToken = ensureCsrfCookie(req, res, config);
-      return res.json({ success: true, data: { ...data, ...(csrfToken ? { csrfToken } : {}) } });
+      return sendConditionalJson(
+        req,
+        res,
+        { success: true, data: { ...data, ...(csrfToken ? { csrfToken } : {}) } },
+        { hashSource: data, visibility: 'private' },
+      );
     }),
   );
 

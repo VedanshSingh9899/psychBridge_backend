@@ -1,4 +1,3 @@
-import redis from "redis";
 import env from "../config/env.js";
 import { getRedisClient, isRedisAvailable } from "../core/redisManager.js";
 

@@ -49,7 +49,6 @@ services:
     environment:
       NODE_ENV: ${NODE_ENV:-production}
       START_MODE: api
-      AUTO_INIT_DB: ${AUTO_INIT_DB:-true}
       HOST: 0.0.0.0
       PORT: 3000
       DATABASE_URL: postgresql://${PG_USER:-postgres}:${PG_PASSWORD:-postgres_dev_password}@postgres:5432/${PG_DATABASE:-psycbridge}
@@ -79,7 +78,6 @@ services:
       ADMIN_SEED_PASSWORD: ${ADMIN_SEED_PASSWORD:-}
     volumes:
       - kyc_storage:/app/storage
-      - avatar_storage:/app/src/storage
 
   worker:
     build:
@@ -106,7 +104,6 @@ services:
       PII_ENCRYPTION_KEY: ${PII_ENCRYPTION_KEY:-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef}
     volumes:
       - kyc_storage:/app/storage
-      - avatar_storage:/app/src/storage
     healthcheck:
       disable: true
 
@@ -114,4 +111,3 @@ volumes:
   postgres_data:
   redis_data:
   kyc_storage:
-  avatar_storage:

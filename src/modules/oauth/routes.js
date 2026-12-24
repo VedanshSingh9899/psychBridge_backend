@@ -20,6 +20,7 @@ import {
   setOAuthStateCookie,
   setSeekerSessionCookies,
 } from '../seekers/tokens.js';
+import { sendConditionalJson } from '../seekers/etag.js';
 import { buildOAuthErrorRedirectUrl, frontendBaseUrl } from './config.js';
 import { createOAuthService } from './service.js';
 
@@ -166,15 +167,16 @@ export function createOAuthRouter(deps = {}) {
   });
 
   // Public provider discovery & live readiness metadata (never leaks secrets)
-  router.get('/providers', (_req, res) => {
-    return res.json({ success: true, data: service.listProviders() });
+  router.get('/providers', (req, res) => {
+    const data = service.listProviders();
+    return sendConditionalJson(req, res, { success: true, data }, { hashSource: data, visibility: 'public' });
   });
 
   router.get(
     '/:provider/status',
     asyncHandler(async (req, res) => {
       const status = service.getProviderStatus(req.params.provider);
-      return res.json({ success: true, data: status });
+      return sendConditionalJson(req, res, { success: true, data: status }, { hashSource: status, visibility: 'public' });
     }),
   );
 

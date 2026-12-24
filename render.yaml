@@ -2,10 +2,9 @@
 # Render Blueprint (Infrastructure as Code) — psycBridge Backend
 # =============================================================================
 # Deploys:
-#   1. psycbridge-backend : Docker Web Service running START_MODE=all
-#                           (Express API + Central Worker Manager: avatar, pdf, kyc-document-worker)
-#   2. psycbridge-redis   : Managed Render Key Value (Redis-compatible, noeviction for BullMQ)
-#   3. psycbridge-db      : Managed Render PostgreSQL 16 (auto-initialized via AUTO_INIT_DB=true)
+#   1. psycbridge-backend : Single-process Docker Web Service (Express API + inline KYC processor)
+#   2. psycbridge-redis   : Managed Render Key Value (Redis-compatible, noeviction)
+#   3. psycbridge-db      : Managed Render PostgreSQL 16 (manual schema migrations via ALTER SQL / `npm run db:init`)
 # =============================================================================
 
 databases:
@@ -34,15 +33,13 @@ services:
         value: production
       - key: HOST
         value: 0.0.0.0
-      # "all" runs both HTTP API and BullMQ workers (avatar, pdf, kyc-document-worker)
-      # inside one container so local storage & TCP health socket work on Free/Single tier.
+      # Single-process API + inline KYC validation/upload eliminates multi-process cold-start thrashing on Free Tier.
       - key: START_MODE
         value: all
-      # Automatically applies psycbridge-schema.sql & optional admin seed on startup
-      - key: AUTO_INIT_DB
-        value: "true"
+      - key: EMBEDDED_SERVICES
+        value: "false"
       - key: KYC_WORKER_MODE
-        value: queue
+        value: inline
       - key: STORAGE_PROVIDER
         value: local
       - key: KYC_STORAGE_DIR
@@ -98,7 +95,7 @@ services:
       - key: SMS_PROVIDER
         value: none
 
-      # Optional initial Super Admin seed (applied idempotently when AUTO_INIT_DB=true)
+      # Optional initial Super Admin seed (used only when running `npm run db:init` manually)
       - key: ADMIN_SEED_EMAIL
         sync: false
       - key: ADMIN_SEED_PASSWORD

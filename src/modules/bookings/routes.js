@@ -20,6 +20,7 @@ import {
 import { COOKIES as PRO_COOKIES, isJtiRevoked, parseCookies, verifyScopedJwt } from '../professionals/tokens.js';
 import { httpError } from '../professionals/validators.js';
 import { SEEKER_COOKIES, SEEKER_JWT_SCOPE } from '../seekers/tokens.js';
+import { sendConditionalJson } from '../seekers/etag.js';
 import { createPaymentGateway } from '../payments/gateway.js';
 import { createBookingsService } from './service.js';
 
@@ -150,8 +151,9 @@ export function createBookingsRouter(deps = {}) {
   const writeLimiter = createScopedRateLimiter({ kv, bucket: 'bookings-write', max: 60, windowSec: 600, failClosed: false });
 
   // Public booking catalog (3 service modes: Online, Offline, At Home; 2 tiers: Psychologist & Gold)
-  router.get('/catalog', (_req, res) => {
-    return res.json({ success: true, data: service.getCatalog() });
+  router.get('/catalog', (req, res) => {
+    const data = service.getCatalog();
+    return sendConditionalJson(req, res, { success: true, data }, { hashSource: data, visibility: 'public' });
   });
 
   // Public verified psychologist directory filtered by tier & client service mode
@@ -159,7 +161,7 @@ export function createBookingsRouter(deps = {}) {
     '/practitioners',
     asyncHandler(async (req, res) => {
       const data = await service.listPractitioners(req.query || {});
-      return res.json({ success: true, data });
+      return sendConditionalJson(req, res, { success: true, data }, { hashSource: data, visibility: 'public' });
     }),
   );
 
@@ -181,7 +183,7 @@ export function createBookingsRouter(deps = {}) {
     requireSeeker,
     asyncHandler(async (req, res) => {
       const data = await service.listSeekerBookings(req.actor.accountId);
-      return res.json({ success: true, data });
+      return sendConditionalJson(req, res, { success: true, data }, { hashSource: data, visibility: 'private' });
     }),
   );
 
@@ -191,7 +193,7 @@ export function createBookingsRouter(deps = {}) {
     requirePractitioner,
     asyncHandler(async (req, res) => {
       const data = await service.listPractitionerBookings(req.actor.accountId);
-      return res.json({ success: true, data });
+      return sendConditionalJson(req, res, { success: true, data }, { hashSource: data, visibility: 'private' });
     }),
   );
 
@@ -213,7 +215,7 @@ export function createBookingsRouter(deps = {}) {
     requireParticipant,
     asyncHandler(async (req, res) => {
       const data = await service.getVideoRoomAccess(req.actor, req.params.roomId);
-      return res.json({ success: true, data });
+      return sendConditionalJson(req, res, { success: true, data }, { hashSource: data, visibility: 'private' });
     }),
   );
 

@@ -10,8 +10,6 @@ import { initPostgres, shutdownPostgres } from '../core/pgManager.js';
 import { SocketServer } from '../core/socket/manager.js';
 import { MESSAGE_TYPES } from '../core/socket/protocol.js';
 import registry from './registry.js';
-import { avatarWorkerDef } from './workers/avatar.worker.js';
-import { pdfWorkerDef } from './workers/pdf.worker.js';
 import { kycDocumentWorkerDef } from './workers/kycDocument.worker.js';
 import { computeBackoff } from '../core/retry.js';
 
@@ -23,11 +21,7 @@ let shuttingDown = false;
 // Register workers - clean, extensible
 function registerAllWorkers() {
   registry.clear();
-  // Add new workers here - single line each
-  registry.register(avatarWorkerDef);
-  registry.register(pdfWorkerDef);
   registry.register(kycDocumentWorkerDef);
-  // Future: registry.register(otherWorkerDef);
   logger.info(`[worker:manager] registered ${registry.count()} workers: ${registry.getAll().map(w => w.name).join(', ')}`);
 }
 

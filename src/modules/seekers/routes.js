@@ -17,6 +17,7 @@ import { isJtiRevoked, parseCookies, verifyScopedJwt } from '../professionals/to
 import { httpError } from '../professionals/validators.js';
 import { createOtpDeliveryService } from '../../services/notifications/otpDelivery.service.js';
 import { createOAuthHandlers } from '../oauth/routes.js';
+import { sendConditionalJson } from './etag.js';
 import { createSeekersService } from './service.js';
 import {
   clearSeekerSessionCookies,
@@ -190,8 +191,9 @@ export function createSeekersRouter(deps = {}) {
   );
 
   // ---- Google OAuth Aliases (delegated to dedicated `src/modules/oauth` module) ----
-  router.get('/auth/google/status', (_req, res) => {
-    return res.json({ success: true, data: oauthHandlers.service.getGoogleStatus() });
+  router.get('/auth/google/status', (req, res) => {
+    const data = oauthHandlers.service.getGoogleStatus();
+    return sendConditionalJson(req, res, { success: true, data }, { hashSource: data, visibility: 'public' });
   });
 
   router.get('/auth/google', oauthLimiter, oauthHandlers.startHandler);
@@ -242,13 +244,18 @@ export function createSeekersRouter(deps = {}) {
     asyncHandler(async (req, res) => {
       const data = await service.getMe(req.actor.accountId);
       const csrfToken = ensureSeekerCsrfCookie(req, res, config);
-      return res.json({
-        success: true,
-        data: {
-          ...data,
-          ...(csrfToken ? { csrfToken } : {}),
+      return sendConditionalJson(
+        req,
+        res,
+        {
+          success: true,
+          data: {
+            ...data,
+            ...(csrfToken ? { csrfToken } : {}),
+          },
         },
-      });
+        { hashSource: data, visibility: 'private' },
+      );
     }),
   );
 

@@ -2,11 +2,18 @@
 // Centralized Redis lifecycle with single retry loop and exponential backoff.
 // Prevents duplicate connection attempts and request-triggered reconnect storms.
 
-import redis from 'redis';
 import env from '../config/env.js';
 import health, { STATUS } from './health.js';
 import logger from '../utils/logger.js';
 import { computeBackoff } from './retry.js';
+
+let redisCreateClientPromise = null;
+async function loadCreateClient() {
+  if (!redisCreateClientPromise) {
+    redisCreateClientPromise = import('@redis/client').then((m) => m.createClient);
+  }
+  return redisCreateClientPromise;
+}
 
 let client = null;
 let retryTimer = null;
@@ -72,7 +79,8 @@ async function connectInternal() {
 
   try {
     if (!client) {
-      client = redis.createClient({
+      const createClient = await loadCreateClient();
+      client = createClient({
         url: env.REDIS_URL,
         socket: {
           reconnectStrategy: false, // we handle retry centrally

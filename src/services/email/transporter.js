@@ -1,16 +1,32 @@
-import nodemailer from 'nodemailer';
 import env from '../../config/env.js';
 import logger from '../../utils/logger.js';
 
 const GOOGLE_OAUTH_TOKEN_URL = 'https://oauth2.googleapis.com/token';
 const GMAIL_SEND_URL = 'https://gmail.googleapis.com/gmail/v1/users/me/messages/send';
 
-// Pure in-memory RFC 2822 MIME compiler — opens ZERO network/SMTP sockets.
-const mimeCompiler = nodemailer.createTransport({
-  streamTransport: true,
-  buffer: true,
-  newline: 'windows',
-});
+let nodemailerPromise = null;
+let mimeCompilerPromise = null;
+
+async function getNodemailer() {
+  if (!nodemailerPromise) {
+    nodemailerPromise = import('nodemailer').then((m) => m.default || m);
+  }
+  return nodemailerPromise;
+}
+
+// Pure in-memory RFC 2822 MIME compiler — lazily created on first email send, opens ZERO sockets.
+async function getMimeCompiler() {
+  if (!mimeCompilerPromise) {
+    mimeCompilerPromise = getNodemailer().then((nodemailer) =>
+      nodemailer.createTransport({
+        streamTransport: true,
+        buffer: true,
+        newline: 'windows',
+      }),
+    );
+  }
+  return mimeCompilerPromise;
+}
 
 function isRealValue(val) {
   const s = String(val || '').trim();
@@ -60,6 +76,7 @@ export async function buildRawMimeBase64Url(mailOptions, config = env) {
     : '"psycBridge" <psycbridge@gmail.com>';
   const from = mailOptions.from || config.EMAIL_FROM || defaultFrom;
 
+  const mimeCompiler = await getMimeCompiler();
   const compiled = await mimeCompiler.sendMail({
     ...mailOptions,
     from,
@@ -73,8 +90,9 @@ export function createEmailClient(config = env, { fetchImpl = globalThis.fetch }
   let inFlightTokenPromise = null;
   let cachedSmtpTransporter = null;
 
-  function getSmtpTransporter() {
+  async function getSmtpTransporter() {
     if (!cachedSmtpTransporter) {
+      const nodemailer = await getNodemailer();
       const smtpPort = Number(config.SMTP_PORT) || 465;
       const useAuth =
         String(config.SMTP_AUTH).toLowerCase() === 'true' ||
@@ -218,7 +236,8 @@ export function createEmailClient(config = env, { fetchImpl = globalThis.fetch }
   async function sendMail(mailOptions) {
     const provider = resolveEmailProvider(config);
     if (provider === 'smtp') {
-      const info = await getSmtpTransporter().sendMail(mailOptions);
+      const smtpTransporter = await getSmtpTransporter();
+      const info = await smtpTransporter.sendMail(mailOptions);
       return {
         messageId: info.messageId || null,
         provider: 'smtp',

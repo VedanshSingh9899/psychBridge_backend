@@ -1,30 +1,37 @@
 // src/start.js
-// Production process supervisor for Docker & Render deployments.
-// Controlled via START_MODE:
-//   - "all"    (default): Runs both API (`src/index.js`) and Central Worker Manager (`src/worker/worker.js`)
-//                         in the same container with shared storage & localhost TCP health socket (:4500).
-//                         Ideal for single-service Render (including Free Tier) or single-container Docker.
-//   - "api"             : Runs only the Express HTTP API server (`src/index.js`).
-//   - "worker"          : Runs only the Central Worker Manager (`src/worker/worker.js`).
+// Single-process production launcher for Docker & Render deployments.
+// Eliminates multi-process V8 boot storms on constrained Free Tier containers (0.1 vCPU / 512 MB RAM):
+//   - "all"    (default): Runs the Express HTTP API directly in-process (sharing one PG pool & Redis client)
+//                         and only lazily starts the single `kyc-document-worker` in-process if
+//                         KYC_WORKER_MODE=queue (zero child Node processes, zero startup DDL).
+//   - "api"             : Runs only the Express HTTP API server in-process.
+//   - "worker"          : Runs only the standalone Central Worker Manager (`src/worker/worker.js`).
+// Note: Schema changes are applied manually via exact ALTER SQL commands (or `npm run db:init` once on a fresh DB).
 
 import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import env from './config/env.js';
-import { runDbInit } from './scripts/initDb.js';
+import health, { WORKER_STATUS } from './core/health.js';
 import logger from './utils/logger.js';
 
 const ROOT_DIR = path.resolve(import.meta.dirname, '..');
 let embeddedRedisChild = null;
 let embeddedPgStarted = false;
+let inProcessKycWorker = null;
+let shuttingDown = false;
 
 function shouldStartEmbeddedServices() {
   const mode = (process.env.EMBEDDED_SERVICES || 'false').trim().toLowerCase();
   if (mode === 'true') return true;
   if (mode === 'false') return false;
   // "auto": start embedded Postgres & Redis if external URLs are not configured
-  const hasExternalDb = Boolean((process.env.DATABASE_URL || '').trim()) || (process.env.PG_HOST && process.env.PG_HOST !== 'localhost' && process.env.PG_HOST !== '127.0.0.1');
-  const hasExternalRedis = Boolean((process.env.REDIS_URL || '').trim()) && !/^redis:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(process.env.REDIS_URL.trim());
+  const hasExternalDb =
+    Boolean((process.env.DATABASE_URL || '').trim()) ||
+    (process.env.PG_HOST && process.env.PG_HOST !== 'localhost' && process.env.PG_HOST !== '127.0.0.1');
+  const hasExternalRedis =
+    Boolean((process.env.REDIS_URL || '').trim()) &&
+    !/^redis:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(process.env.REDIS_URL.trim());
   return !hasExternalDb && !hasExternalRedis;
 }
 
@@ -33,31 +40,31 @@ function startEmbeddedServicesIfNeeded() {
 
   logger.info('[launcher] starting embedded Redis & PostgreSQL inside container');
 
-  // 1. Start Redis
-  embeddedRedisChild = spawn('su-exec', ['redis', 'redis-server', '--dir', '/var/lib/redis', '--maxmemory-policy', 'noeviction'], {
-    stdio: 'ignore',
-  });
+  embeddedRedisChild = spawn(
+    'su-exec',
+    ['redis', 'redis-server', '--dir', '/var/lib/redis', '--maxmemory-policy', 'noeviction'],
+    { stdio: 'ignore' },
+  );
   process.env.REDIS_URL = process.env.REDIS_URL || 'redis://127.0.0.1:6379';
 
-  // 2. Initialize & start PostgreSQL
   const pgData = '/var/lib/postgresql/data';
   if (!fs.existsSync(path.join(pgData, 'PG_VERSION'))) {
     logger.info('[launcher] initializing embedded PostgreSQL data directory');
     execFileSync('su-exec', ['postgres', 'initdb', '-D', pgData, '--auth=trust'], { stdio: 'inherit' });
   }
-  execFileSync('su-exec', ['postgres', 'pg_ctl', '-D', pgData, '-l', '/tmp/postgres.log', '-o', '-k /run/postgresql', 'start'], {
-    stdio: 'inherit',
-  });
+  execFileSync(
+    'su-exec',
+    ['postgres', 'pg_ctl', '-D', pgData, '-l', '/tmp/postgres.log', '-o', '-k /run/postgresql', 'start'],
+    { stdio: 'inherit' },
+  );
   embeddedPgStarted = true;
 
-  // Ensure database exists
   try {
-    execFileSync('su-exec', ['postgres', 'psql', '-h', '/run/postgresql', '-tc', "SELECT 1 FROM pg_database WHERE datname='psycbridge'"], {
-      stdio: 'pipe',
-    });
-    const out = execFileSync('su-exec', ['postgres', 'psql', '-h', '/run/postgresql', '-tAc', "SELECT 1 FROM pg_database WHERE datname='psycbridge'"], {
-      encoding: 'utf8',
-    }).trim();
+    const out = execFileSync(
+      'su-exec',
+      ['postgres', 'psql', '-h', '/run/postgresql', '-tAc', "SELECT 1 FROM pg_database WHERE datname='psycbridge'"],
+      { encoding: 'utf8' },
+    ).trim();
     if (out !== '1') {
       execFileSync('su-exec', ['postgres', 'createdb', '-h', '/run/postgresql', 'psycbridge'], { stdio: 'inherit' });
     }
@@ -76,11 +83,15 @@ function startEmbeddedServicesIfNeeded() {
 
 function stopEmbeddedServices() {
   if (embeddedRedisChild && !embeddedRedisChild.killed) {
-    try { embeddedRedisChild.kill('SIGTERM'); } catch {}
+    try {
+      embeddedRedisChild.kill('SIGTERM');
+    } catch {}
   }
   if (embeddedPgStarted) {
     try {
-      execFileSync('su-exec', ['postgres', 'pg_ctl', '-D', '/var/lib/postgresql/data', 'stop', '-m', 'fast'], { stdio: 'ignore' });
+      execFileSync('su-exec', ['postgres', 'pg_ctl', '-D', '/var/lib/postgresql/data', 'stop', '-m', 'fast'], {
+        stdio: 'ignore',
+      });
     } catch {}
   }
 }
@@ -89,8 +100,6 @@ function ensureStorageDirectories() {
   const dirs = [
     path.join(ROOT_DIR, 'storage', 'kyc', 'incoming'),
     path.join(ROOT_DIR, 'storage', 'kyc', 'vault'),
-    path.join(ROOT_DIR, 'src', 'storage', 'raw'),
-    path.join(ROOT_DIR, 'src', 'storage', 'processed'),
     path.resolve(env.KYC_STORAGE_DIR, 'incoming'),
     path.resolve(env.KYC_STORAGE_DIR, 'vault'),
   ];
@@ -99,112 +108,48 @@ function ensureStorageDirectories() {
   }
 }
 
-async function maybeInitDb() {
-  if (!env.AUTO_INIT_DB) return;
+async function startInProcessKycWorker() {
+  if (shuttingDown || inProcessKycWorker) return;
   try {
-    await runDbInit({ closePool: true });
+    const { kycDocumentWorkerDef } = await import('./worker/workers/kycDocument.worker.js');
+    if (shuttingDown || inProcessKycWorker) return;
+    const instance = kycDocumentWorkerDef.create();
+    await instance.start({ url: env.REDIS_URL });
+    inProcessKycWorker = instance;
+    health.setWorkerStatus(kycDocumentWorkerDef.name, WORKER_STATUS.READY);
+    logger.info('[launcher] in-process kyc-document-worker ready');
   } catch (err) {
-    logger.warn(`[launcher] AUTO_INIT_DB failed (continuing startup; DB retry loop will recover): ${err.message}`);
+    logger.warn(`[launcher] in-process kyc-document-worker start deferred: ${err.message}`);
+    health.setWorkerStatus('kyc-document-worker', WORKER_STATUS.UNAVAILABLE, err.message);
   }
 }
 
-function startSupervisorAll() {
-  let shuttingDown = false;
-  let apiChild = null;
-  let workerChild = null;
-  let workerRestartCount = 0;
-  let workerWindowStart = Date.now();
-  let workerRestartTimer = null;
-
-  function spawnWorker() {
-    if (shuttingDown) return;
-    workerChild = spawn(process.execPath, [path.join(ROOT_DIR, 'src', 'worker', 'worker.js')], {
-      cwd: ROOT_DIR,
-      env: { ...process.env, WORKER_SOCKET_HOST: process.env.WORKER_SOCKET_HOST || '127.0.0.1' },
-      stdio: 'inherit',
-    });
-
-    workerChild.on('exit', (code, signal) => {
-      if (shuttingDown) return;
-      logger.warn(`[launcher] worker process exited (code=${code}, signal=${signal})`);
-
-      const now = Date.now();
-      if (now - workerWindowStart > env.WORKER_RESTART_WINDOW_MS) {
-        workerRestartCount = 0;
-        workerWindowStart = now;
-      }
-      workerRestartCount += 1;
-
-      if (workerRestartCount > env.WORKER_MAX_RESTARTS) {
-        logger.error(`[launcher] worker exceeded restart budget (${env.WORKER_MAX_RESTARTS}); keeping API online in degraded mode`);
-        return;
-      }
-
-      const delay = Math.min(30000, 1000 * 2 ** (workerRestartCount - 1));
-      logger.info(`[launcher] restarting worker process in ${delay}ms (attempt ${workerRestartCount}/${env.WORKER_MAX_RESTARTS})`);
-      workerRestartTimer = setTimeout(spawnWorker, delay);
-      if (workerRestartTimer.unref) workerRestartTimer.unref();
-    });
+function attachInProcessKycWorkerWhenRedisReady() {
+  // Only needed when KYC_WORKER_MODE=queue; inline mode handles KYC uploads directly with zero BullMQ overhead.
+  if (env.KYC_WORKER_MODE !== 'queue') {
+    return;
   }
 
-  function spawnApi() {
-    apiChild = spawn(process.execPath, [path.join(ROOT_DIR, 'src', 'index.js')], {
-      cwd: ROOT_DIR,
-      env: { ...process.env, WORKER_SOCKET_HOST: process.env.WORKER_SOCKET_HOST || '127.0.0.1' },
-      stdio: 'inherit',
-    });
+  // Defer worker startup slightly so the API handles immediate post-cold-start traffic at full CPU
+  const trigger = () => {
+    if (shuttingDown || inProcessKycWorker || !health.isRedisAvailable()) return;
+    void startInProcessKycWorker();
+  };
 
-    apiChild.on('exit', (code, signal) => {
-      if (shuttingDown) return;
-      logger.error(`[launcher] API process exited (code=${code}, signal=${signal}); shutting down container`);
-      shutdown('SIGTERM', code ?? 1);
-    });
+  if (health.isRedisAvailable()) {
+    const t = setTimeout(trigger, 250);
+    if (t.unref) t.unref();
   }
 
-  function shutdown(signal = 'SIGTERM', exitCode = 0) {
-    if (shuttingDown) return;
-    shuttingDown = true;
-    if (workerRestartTimer) clearTimeout(workerRestartTimer);
-    logger.info(`[launcher] forwarding ${signal} to API and Worker processes`);
-
-    const waitPromises = [];
-    for (const child of [apiChild, workerChild]) {
-      if (child && child.exitCode === null && !child.killed) {
-        waitPromises.push(
-          new Promise((resolve) => {
-            child.once('exit', () => resolve());
-            try {
-              child.kill(signal);
-            } catch {
-              resolve();
-            }
-          }),
-        );
-      }
+  health.on('change', (snap) => {
+    if (snap.redis.status === 'CONNECTED' && !inProcessKycWorker && !shuttingDown) {
+      trigger();
     }
-
-    const forceTimer = setTimeout(() => {
-      logger.warn('[launcher] force exiting after graceful timeout');
-      process.exit(exitCode);
-    }, 8000);
-    if (forceTimer.unref) forceTimer.unref();
-
-    Promise.allSettled(waitPromises).then(() => {
-      clearTimeout(forceTimer);
-      stopEmbeddedServices();
-      process.exit(exitCode);
-    });
-  }
-
-  process.on('SIGTERM', () => shutdown('SIGTERM', 0));
-  process.on('SIGINT', () => shutdown('SIGINT', 0));
-
-  logger.info('[launcher] START_MODE=all -> launching Central Worker Manager + HTTP API');
-  spawnWorker();
-  spawnApi();
+  });
 }
 
 async function boot() {
+  const bootStart = Date.now();
   ensureStorageDirectories();
   startEmbeddedServicesIfNeeded();
   const mode = (env.START_MODE || 'all').toLowerCase();
@@ -216,15 +161,38 @@ async function boot() {
     return;
   }
 
-  await maybeInitDb();
+  // Orchestrate HTTP API in-process so Render Free Tier boots ONE Node.js runtime instead of THREE.
+  process.env.PSYCBRIDGE_MANUAL_START = '1';
+  const { startServer, gracefulShutdown } = await import('./app.js');
 
-  if (mode === 'api') {
-    logger.info('[launcher] START_MODE=api -> launching HTTP API only');
-    await import('./index.js');
-    return;
+  const shutdown = async (signal = 'SIGTERM') => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    logger.info(`[launcher] shutting down (${signal})`);
+    if (inProcessKycWorker) {
+      await inProcessKycWorker.stop().catch((e) => logger.warn(`[launcher] worker stop error: ${e.message}`));
+      inProcessKycWorker = null;
+    }
+    await gracefulShutdown(signal, { exit: false }).catch((e) =>
+      logger.warn(`[launcher] app shutdown error: ${e.message}`),
+    );
+    stopEmbeddedServices();
+    setTimeout(() => process.exit(0), 150);
+  };
+
+  process.on('SIGTERM', () => void shutdown('SIGTERM'));
+  process.on('SIGINT', () => void shutdown('SIGINT'));
+
+  const connectExternalWorkerSocket = mode === 'api' && env.KYC_WORKER_MODE === 'queue';
+
+  // Start HTTP server immediately while PG + Redis pools connect in parallel
+  await startServer({ connectWorkerSocket: connectExternalWorkerSocket });
+
+  if (mode === 'all') {
+    attachInProcessKycWorkerWhenRedisReady();
   }
 
-  startSupervisorAll();
+  logger.info(`[launcher] boot ready in ${Date.now() - bootStart}ms (mode=${mode}, kycWorker=${env.KYC_WORKER_MODE})`);
 }
 
 boot().catch((err) => {

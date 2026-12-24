@@ -28,7 +28,6 @@ const cookieSameSite = ['strict', 'lax', 'none'].includes(rawSameSite) ? rawSame
 export default {
   NODE_ENV: nodeEnv,
   START_MODE: (process.env.START_MODE || 'all').trim().toLowerCase(), // all | api | worker
-  AUTO_INIT_DB: process.env.AUTO_INIT_DB === 'true',
 
   PORT: defaultPort,
   SERVER_PORT: defaultPort,
@@ -130,7 +129,6 @@ export default {
   GOOGLE_AUTH_SCOPES: (process.env.GOOGLE_AUTH_SCOPES || 'openid email profile').trim(),
   GOOGLE_AUTH_PROMPT: (process.env.GOOGLE_AUTH_PROMPT || 'select_account').trim(),
   GOOGLE_STATE_TTL_SEC: Number(process.env.GOOGLE_STATE_TTL_SEC) || 600,
-  GOOGLE_DEFAULT_INSTITUTE_ID: process.env.GOOGLE_DEFAULT_INSTITUTE_ID || '',
 
   // ---- Payment Gateway & Booking Pricing ----
   // PAYMENT_GATEWAY_PROVIDER: 'placeholder' (built-in sandbox with real HMAC verification) | 'razorpay' | 'stripe'
