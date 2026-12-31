@@ -1269,7 +1269,8 @@ export function createAdminService({ pool, kv, storage, otpDelivery, config = en
     }
 
     const res = await pool.query(
-      `SELECT a.id, p.practitioner_tier, p.service_modes, p.consultation_mode, p.at_home_surcharge_inr
+      `SELECT a.id, p.practitioner_tier, p.service_modes, p.consultation_mode,
+              p.at_home_surcharge_inr, p.is_student_intern, p.category
        FROM accounts a
        JOIN practitioner_profiles p ON p.account_id = a.id
        WHERE a.id = $1 AND a.primary_role = 'practitioner'`,
@@ -1279,6 +1280,16 @@ export function createAdminService({ pool, kv, storage, otpDelivery, config = en
       throw httpError(404, 'REGISTRATION_NOT_FOUND', 'Registration record not found.');
     }
     const curr = res.rows[0];
+    const isPeerOrIntern =
+      Boolean(curr.is_student_intern) ||
+      String(curr.category || '').toLowerCase().includes('peer listener');
+    if (tier === 'psychologist_gold' && isPeerOrIntern) {
+      throw httpError(
+        400,
+        'VALIDATION_ERROR',
+        'Supervised peer listeners and student interns cannot be assigned Psychologist Gold / Premium tier.',
+      );
+    }
     const currentModes = normalizeProfessionalServiceModes({
       serviceModes: curr.service_modes,
       consultationMode: curr.consultation_mode,
@@ -1442,6 +1453,83 @@ export function createAdminService({ pool, kv, storage, otpDelivery, config = en
     };
   }
 
+  async function dismissQueueCase(actor, caseId, body = {}, meta = {}) {
+    if (!UUID_RE.test(String(caseId || ''))) {
+      throw httpError(404, 'QUEUE_CASE_NOT_FOUND', 'Queue case not found.');
+    }
+    const reason =
+      String(body?.reason || '').trim().slice(0, 240) || 'Dismissed stale or abandoned queue request by admin';
+
+    const updated = await pool.query(
+      `UPDATE support_cases
+       SET status = 'closed', updated_at = NOW()
+       WHERE id = $1 AND status IN ('queued', 'stuck')
+       RETURNING id, seeker_alias, status`,
+      [caseId],
+    );
+    if (updated.rowCount === 0) {
+      throw httpError(404, 'QUEUE_CASE_NOT_FOUND', 'Active queued case not found or already closed.');
+    }
+
+    const row = updated.rows[0];
+    await writeAudit(pool, {
+      actorId: actor.accountId,
+      actorRole: actor.role,
+      action: 'ADMIN_QUEUE_CASE_DISMISSED',
+      targetType: 'support_case',
+      targetId: row.id,
+      reason,
+      metadata: { seekerAlias: row.seeker_alias },
+      meta,
+    });
+
+    return {
+      caseId: row.id,
+      seekerAlias: row.seeker_alias,
+      status: row.status,
+    };
+  }
+
+  async function clearStaleQueueCases(actor, body = {}, meta = {}) {
+    const parsedMin = Number.parseInt(String(body?.olderThanMinutes ?? '60'), 10);
+    const olderThanMinutes = Number.isNaN(parsedMin) ? 60 : Math.min(10080, Math.max(15, parsedMin));
+    const reason =
+      String(body?.reason || '').trim().slice(0, 240) ||
+      `Cleared stale queue entries waiting more than ${olderThanMinutes} minutes`;
+
+    const updated = await pool.query(
+      `UPDATE support_cases
+       SET status = 'closed', updated_at = NOW()
+       WHERE status IN ('queued', 'stuck')
+         AND created_at < NOW() - ($1::int * INTERVAL '1 minute')
+       RETURNING id, seeker_alias`,
+      [olderThanMinutes],
+    );
+
+    const dismissedIds = updated.rows.map((r) => r.id);
+    if (dismissedIds.length > 0) {
+      await writeAudit(pool, {
+        actorId: actor.accountId,
+        actorRole: actor.role,
+        action: 'ADMIN_STALE_QUEUE_CLEARED',
+        targetType: 'support_case',
+        targetId: dismissedIds[0],
+        reason,
+        metadata: {
+          olderThanMinutes,
+          dismissedCount: dismissedIds.length,
+          dismissedCaseIds: dismissedIds.slice(0, 25),
+        },
+        meta,
+      });
+    }
+
+    return {
+      dismissedCount: dismissedIds.length,
+      olderThanMinutes,
+    };
+  }
+
   async function listAuditLogs(query = {}) {
     const limit = Math.min(100, Math.max(1, Number.parseInt(String(query.limit || '40'), 10) || 40));
     const res = await pool.query(
@@ -1470,6 +1558,8 @@ export function createAdminService({ pool, kv, storage, otpDelivery, config = en
     updatePractitionerTier,
     notifyPractitioner,
     getLiveQueue,
+    dismissQueueCase,
+    clearStaleQueueCases,
     listAuditLogs,
   };
 }

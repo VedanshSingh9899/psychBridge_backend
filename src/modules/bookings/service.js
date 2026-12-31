@@ -234,7 +234,7 @@ export function createBookingsService({
       res = await pool.query(
         `SELECT a.id AS account_id,
                 p.full_legal_name, p.public_alias, p.base_city, p.base_state,
-                p.category, p.languages, p.focus_areas, p.therapeutic_approaches,
+                p.category, p.is_student_intern, p.languages, p.focus_areas, p.therapeutic_approaches,
                 p.consultation_mode, p.practitioner_tier, p.service_modes,
                 p.at_home_surcharge_inr, p.session_fee_inr, p.short_bio,
                 p.availability_mode,
@@ -260,9 +260,13 @@ export function createBookingsService({
 
     const items = [];
     for (const row of res.rows) {
-      const tier = PRACTITIONER_TIER_SET.has(row.practitioner_tier)
+      const isPeerOrIntern =
+        Boolean(row.is_student_intern) ||
+        String(row.category || '').toLowerCase().includes('peer listener');
+      const rawTier = PRACTITIONER_TIER_SET.has(row.practitioner_tier)
         ? row.practitioner_tier
         : 'psychologist';
+      const tier = isPeerOrIntern ? 'psychologist' : rawTier;
       const tierMeta = getTierMeta(tier);
       const availableServiceModes = normalizeClientServiceModes({
         serviceModes: row.service_modes,
@@ -865,6 +869,7 @@ export function createBookingsService({
       const pracRes = await client.query(
         `SELECT a.id, a.status,
                 p.full_legal_name, p.public_alias, p.verification_stage, p.is_publicly_listed,
+                p.category, p.is_student_intern,
                 p.practitioner_tier, p.service_modes, p.consultation_mode,
                 p.session_fee_inr, p.at_home_surcharge_inr, p.base_city, p.availability_mode
          FROM accounts a
@@ -881,9 +886,13 @@ export function createBookingsService({
         throw httpError(400, 'PRACTITIONER_UNAVAILABLE', 'Selected psychologist is not currently available for booking.');
       }
 
-      const tier = PRACTITIONER_TIER_SET.has(prac.practitioner_tier)
+      const isPeerOrIntern =
+        Boolean(prac.is_student_intern) ||
+        String(prac.category || '').toLowerCase().includes('peer listener');
+      const rawTier = PRACTITIONER_TIER_SET.has(prac.practitioner_tier)
         ? prac.practitioner_tier
         : 'psychologist';
+      const tier = isPeerOrIntern ? 'psychologist' : rawTier;
       const availableModes = normalizeClientServiceModes({
         serviceModes: prac.service_modes,
         consultationMode: prac.consultation_mode,

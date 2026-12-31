@@ -357,6 +357,28 @@ export function createAdminRouter(deps = {}) {
     }),
   );
 
+  router.post(
+    '/queue/:caseId/dismiss',
+    writeLimiter,
+    requireAdmin,
+    csrfGuard,
+    asyncHandler(async (req, res) => {
+      const data = await service.dismissQueueCase(req.actor, req.params.caseId, req.body, requestMeta(req));
+      return res.json({ success: true, data });
+    }),
+  );
+
+  router.post(
+    '/queue/clear-stale',
+    writeLimiter,
+    requireAdmin,
+    csrfGuard,
+    asyncHandler(async (req, res) => {
+      const data = await service.clearStaleQueueCases(req.actor, req.body, requestMeta(req));
+      return res.json({ success: true, data });
+    }),
+  );
+
   router.get(
     '/audit-logs',
     requireAdmin,
