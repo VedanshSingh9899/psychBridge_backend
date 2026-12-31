@@ -3210,7 +3210,7 @@ export function createProfessionalsService({
         phoneVerified: Boolean(acc.phone_verified_at),
         capabilities: capabilitiesForStage('submitted'),
         pendingProcessingDocuments,
-        loginHint: `Sign in anytime using Temporary Login ID "${codes.provisionalCode}", your verified email, or mobile number with your password (set one under Settings or Forgot Password) or OTP.`,
+        loginHint: `Use Temporary Login ID "${codes.provisionalCode}", your verified email, or your mobile number with OTP to sign in.`,
       };
 
       folderName = buildPractitionerFolderName(finalLegalName, accountId);

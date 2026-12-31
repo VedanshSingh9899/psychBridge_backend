@@ -1236,26 +1236,9 @@ END $$;
 -- Indexes that depend on forward-migrated columns must run AFTER the DO $$ block
 CREATE INDEX IF NOT EXISTS idx_bookings_practitioner_time
   ON consultation_bookings(practitioner_id, scheduled_start_at)
-  WHERE status IN ('pending_payment', 'requested', 'confirmed', 'in_progress');
+  WHERE status IN ('pending_payment', 'requested', 'confirmed');
 CREATE INDEX IF NOT EXISTS idx_bookings_video_room
   ON consultation_bookings(video_room_id)
   WHERE video_room_id IS NOT NULL;
-CREATE INDEX IF NOT EXISTS idx_bookings_expiration
-  ON consultation_bookings(expires_at)
-  WHERE status IN ('pending_payment', 'requested') AND expires_at IS NOT NULL;
-CREATE INDEX IF NOT EXISTS idx_bookings_reminder
-  ON consultation_bookings(scheduled_start_at)
-  WHERE status = 'confirmed' AND reminder_sent_at IS NULL;
-CREATE INDEX IF NOT EXISTS idx_bookings_practitioner_status_time
-  ON consultation_bookings(practitioner_id, status, scheduled_start_at DESC);
-CREATE INDEX IF NOT EXISTS idx_bookings_seeker_status_time
-  ON consultation_bookings(seeker_account_id, status, scheduled_start_at DESC)
-  WHERE seeker_account_id IS NOT NULL;
-CREATE INDEX IF NOT EXISTS idx_availability_practitioner_day
-  ON practitioner_availability_slots(practitioner_id, day_of_week)
-  WHERE is_active = TRUE AND day_of_week IS NOT NULL;
-CREATE INDEX IF NOT EXISTS idx_availability_practitioner_date
-  ON practitioner_availability_slots(practitioner_id, specific_date)
-  WHERE is_active = TRUE AND specific_date IS NOT NULL;
 
 COMMIT;
