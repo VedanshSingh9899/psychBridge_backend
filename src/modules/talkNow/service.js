@@ -1,16 +1,28 @@
 // backend/src/modules/talkNow/service.js
-// Live Talk Now, Triage, Listener Presence/Queue & Encrypted Ephemeral Chat Service.
-// Backed by canonical PostgreSQL schema (`seeker_devices`, `support_cases`,
+// Live Talk Now, Triage, Listener Auth/Presence/Queue & Encrypted Ephemeral Chat Service.
+// Backed by canonical PostgreSQL schema (`accounts`, `seeker_devices`, `support_cases`,
 // `talk_sessions`, `session_messages`, `listener_profiles`) with AES-256-GCM
-// message encryption and 48-hour auto-burn expiry.
+// message encryption, 48-hour auto-burn expiry, and strict participant ownership checks.
 
 import crypto from 'node:crypto';
 import env from '../../config/env.js';
-import { resolvePiiKey, sha256Hex } from '../../utils/crypto.js';
-import { httpError } from '../professionals/validators.js';
+import { createOtpDeliveryService } from '../../services/notifications/otpDelivery.service.js';
+import {
+  generateNumericOtp,
+  hmacSha256Hex,
+  maskEmail,
+  maskPhone,
+  resolveOtpSecret,
+  resolvePiiKey,
+  sha256Hex,
+  timingSafeEqualHex,
+} from '../../utils/crypto.js';
 import { getTalkAnonymouslyPlan } from '../payments/gateway.js';
+import { revokeJti } from '../professionals/tokens.js';
+import { httpError, normalizeEmail, normalizeIndianPhone } from '../professionals/validators.js';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const ADMIN_ROLES = new Set(['coordinator', 'clinical_reviewer', 'super_admin']);
 
 const ALIAS_ADJ = [
   'Quiet', 'Warm', 'Gentle', 'Calm', 'Soft', 'Still', 'Clear', 'Kind', 'Steady', 'Bright',
@@ -85,8 +97,55 @@ function sanitizeListenerSlug(raw) {
   return cleaned || 'listener-1';
 }
 
-export function createTalkNowService({ pool, kv, config = env }) {
+function parseListenerIdentifier(body = {}) {
+  const raw = String(body.identifier ?? body.email ?? body.phone ?? '').trim();
+  if (!raw) {
+    throw httpError(400, 'VALIDATION_ERROR', 'Enter your registered shift email or 10-digit mobile number.');
+  }
+  if (raw.includes('@')) {
+    const email = normalizeEmail(raw);
+    if (!email) {
+      throw httpError(400, 'VALIDATION_ERROR', 'Enter a valid email address.');
+    }
+    return { channel: 'email', target: email, masked: maskEmail(email) };
+  }
+  const phoneE164 = normalizeIndianPhone(raw);
+  if (!phoneE164) {
+    throw httpError(400, 'VALIDATION_ERROR', 'Enter a valid 10-digit Indian mobile number or email address.');
+  }
+  return { channel: 'phone', target: phoneE164, masked: maskPhone(phoneE164) };
+}
+
+function assertSessionAccess(sess, actor, { allowAdmin = false } = {}) {
+  if (!actor) {
+    throw httpError(401, 'NOT_AUTHENTICATED', 'Authentication is required for this session.');
+  }
+  if (actor.type === 'talk_seeker') {
+    if (actor.caseId !== sess.case_id) {
+      throw httpError(403, 'FORBIDDEN', 'You do not have access to this conversation.');
+    }
+    return 'seeker';
+  }
+  if (actor.type === 'responder') {
+    if (ADMIN_ROLES.has(actor.role)) {
+      if (allowAdmin) return 'listener';
+      throw httpError(403, 'CHAT_PRIVACY_POLICY', 'Administrators cannot read or post private Talk Now chat messages.');
+    }
+    if (sess.responder_account_id && actor.accountId === sess.responder_account_id) {
+      return 'listener';
+    }
+    throw httpError(403, 'FORBIDDEN', 'Only the assigned listener or practitioner can access this session.');
+  }
+  throw httpError(403, 'FORBIDDEN', 'Access denied.');
+}
+
+export function createTalkNowService({ pool, kv, otpDelivery = null, config = env }) {
+  const deliverySvc = otpDelivery || createOtpDeliveryService(config);
   const queueCap = Number(config.TALK_NOW_QUEUE_CAP) || 50;
+  const otpTtlSec = Math.max(120, Number(config.OTP_EXPIRATION) || 600);
+  const otpMaxAttempts = Math.max(3, Number(config.OTP_MAX_ATTEMPTS) || 5);
+  const otpCooldownSec =
+    config.NODE_ENV === 'test' ? 0 : Math.max(0, Number(config.OTP_RESEND_COOLDOWN_SEC ?? 30));
   const freeWindowSec =
     config.TALK_NOW_FREE_WINDOW_SEC !== undefined
       ? Number(config.TALK_NOW_FREE_WINDOW_SEC)
@@ -104,47 +163,304 @@ export function createTalkNowService({ pool, kv, config = env }) {
     return Number(res.rows[0]?.total || 0);
   }
 
-  async function ensurePilotListener(client, rawListenerId) {
-    const slug = sanitizeListenerSlug(rawListenerId);
-    const email = `${slug}@pilot.psycbridge.local`;
-
-    const existing = await client.query(
-      `SELECT l.account_id, l.display_alias
-       FROM listener_profiles l
-       WHERE l.display_alias = $1
-       LIMIT 1`,
-      [slug],
-    );
-    if (existing.rowCount > 0) {
-      return existing.rows[0].account_id;
-    }
-
-    const accByEmail = await client.query(
-      `SELECT id FROM accounts WHERE email = $1 LIMIT 1`,
-      [email],
-    );
-    let accountId = accByEmail.rows[0]?.id || null;
-
-    if (!accountId) {
-      const insAcc = await client.query(
-        `INSERT INTO accounts (primary_role, email, auth_provider, status)
-         VALUES ('listener', $1, 'otp_only', 'active')
-         ON CONFLICT (email) DO UPDATE SET updated_at = now()
-         RETURNING id`,
-        [email],
-      );
-      accountId = insAcc.rows[0].id;
-    }
-
-    await client.query(
-      `INSERT INTO listener_profiles (account_id, display_alias, languages, availability_mode, is_approved)
-       VALUES ($1, $2, ARRAY['hi', 'en'], 'available', TRUE)
-       ON CONFLICT (account_id) DO UPDATE SET is_approved = TRUE`,
-      [accountId, slug],
-    );
-    return accountId;
+  async function availabilitySummary() {
+    const online = await countOnlineResponders();
+    const openNow = isTalkHours();
+    return {
+      online_count: online,
+      hours_open: openNow,
+      next_slot: openNow ? undefined : nextSlotIso(),
+    };
   }
 
+  // --------------------------------------------------------------------------
+  // SERVER-SIDE LISTENER OTP AUTHENTICATION (Redis HMAC-OTP + PostgreSQL role)
+  // --------------------------------------------------------------------------
+  async function sendListenerOtp(body = {}) {
+    const { channel, target, masked } = parseListenerIdentifier(body);
+    const displayName = body.displayName ? String(body.displayName).trim().slice(0, 40) : '';
+
+    if (!kv || kv.isOpen === false) {
+      throw httpError(503, 'SERVICE_UNAVAILABLE', 'Verification store is temporarily unavailable.');
+    }
+
+    const targetHash = sha256Hex(`${channel}:${target}`);
+    const otpKey = `pb:listener:otp:${targetHash}`;
+    const cdKey = `pb:listener:otp:cd:${targetHash}`;
+
+    if (otpCooldownSec > 0) {
+      const onCooldown = await kv.get(cdKey);
+      if (onCooldown) {
+        throw httpError(429, 'OTP_COOLDOWN', `Please wait ${otpCooldownSec} seconds before requesting another code.`, {
+          retry_after_sec: otpCooldownSec,
+        });
+      }
+    }
+
+    // Verify existing account role isolation before sending OTP
+    const existingAcc = await pool.query(
+      channel === 'email'
+        ? `SELECT id, primary_role, status FROM accounts WHERE email = $1 LIMIT 1`
+        : `SELECT id, primary_role, status FROM accounts WHERE phone_e164 = $1 LIMIT 1`,
+      [target],
+    );
+    if (existingAcc.rowCount > 0) {
+      const acc = existingAcc.rows[0];
+      if (acc.primary_role !== 'listener') {
+        throw httpError(
+          403,
+          'ROLE_NOT_ALLOWED',
+          'This contact belongs to another portal role. Use your dedicated Listener shift email or mobile.',
+        );
+      }
+      if (acc.status !== 'active') {
+        throw httpError(403, 'ACCOUNT_INACTIVE', `Listener account is ${acc.status}. Contact operations.`);
+      }
+    }
+
+    const otp = generateNumericOtp(6);
+    const otpHmac = hmacSha256Hex(`${channel}:${target}:${otp}`, resolveOtpSecret(config));
+
+    const delivery = await deliverySvc.sendOtp({
+      channel,
+      target,
+      otp,
+      purpose: 'login',
+      recipientName: displayName || 'Supervised Listener',
+      ttlSec: otpTtlSec,
+      portalLabel: 'psycBridge Listener Desk',
+    });
+
+    await kv.set(
+      otpKey,
+      JSON.stringify({
+        channel,
+        target,
+        otpHmac,
+        displayName,
+        attempts: 0,
+        createdAt: Date.now(),
+      }),
+      { EX: otpTtlSec },
+    );
+    if (otpCooldownSec > 0) {
+      await kv.set(cdKey, '1', { EX: otpCooldownSec });
+    }
+
+    return {
+      sent: true,
+      channel,
+      maskedTarget: delivery.maskedTarget || masked,
+      expiresInSec: otpTtlSec,
+      deliveryMode: delivery.mode || 'live',
+      ...(delivery.devOtp && config.NODE_ENV !== 'production' ? { devOtp: delivery.devOtp } : {}),
+    };
+  }
+
+  async function verifyListenerOtp(body = {}) {
+    const { channel, target, masked } = parseListenerIdentifier(body);
+    const code = String(body.code ?? body.otp ?? '').replace(/\D/g, '');
+    const displayNameInput = body.displayName ? String(body.displayName).trim().slice(0, 40) : '';
+
+    if (!/^\d{6}$/.test(code)) {
+      throw httpError(400, 'VALIDATION_ERROR', 'Enter the 6-digit verification code.');
+    }
+    if (!kv || kv.isOpen === false) {
+      throw httpError(503, 'SERVICE_UNAVAILABLE', 'Verification store is temporarily unavailable.');
+    }
+
+    const targetHash = sha256Hex(`${channel}:${target}`);
+    const otpKey = `pb:listener:otp:${targetHash}`;
+    const raw = await kv.get(otpKey);
+    if (!raw) {
+      throw httpError(401, 'OTP_EXPIRED', 'Verification code expired or was not requested. Send a new code.');
+    }
+
+    let rec;
+    try {
+      rec = JSON.parse(raw);
+    } catch {
+      await kv.del(otpKey).catch(() => {});
+      throw httpError(401, 'OTP_EXPIRED', 'Verification code expired. Please request a new code.');
+    }
+
+    const expectedHmac = hmacSha256Hex(`${channel}:${target}:${code}`, resolveOtpSecret(config));
+    if (!timingSafeEqualHex(expectedHmac, rec.otpHmac)) {
+      const nextAttempts = Number(rec.attempts || 0) + 1;
+      if (nextAttempts >= otpMaxAttempts) {
+        await kv.del(otpKey).catch(() => {});
+        throw httpError(429, 'OTP_LOCKED', 'Too many incorrect attempts. Request a fresh verification code.');
+      }
+      await kv.set(otpKey, JSON.stringify({ ...rec, attempts: nextAttempts }), { EX: otpTtlSec }).catch(() => {});
+      throw httpError(401, 'INVALID_OTP', 'Incorrect verification code.', {
+        attemptsRemaining: otpMaxAttempts - nextAttempts,
+      });
+    }
+
+    // Consume OTP immediately (single-use)
+    await kv.del(otpKey).catch(() => {});
+
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+
+      const accRes = await client.query(
+        channel === 'email'
+          ? `SELECT id, primary_role, email, phone_e164, status FROM accounts WHERE email = $1 LIMIT 1`
+          : `SELECT id, primary_role, email, phone_e164, status FROM accounts WHERE phone_e164 = $1 LIMIT 1`,
+        [target],
+      );
+
+      let account = accRes.rows[0] || null;
+      if (account) {
+        if (account.primary_role !== 'listener') {
+          throw httpError(403, 'ROLE_NOT_ALLOWED', 'This contact is registered under a different portal role.');
+        }
+        if (account.status !== 'active') {
+          throw httpError(403, 'ACCOUNT_INACTIVE', `Listener account is ${account.status}.`);
+        }
+        await client.query(
+          channel === 'email'
+            ? `UPDATE accounts SET email_verified_at = COALESCE(email_verified_at, now()), last_login_at = now() WHERE id = $1`
+            : `UPDATE accounts SET phone_verified_at = COALESCE(phone_verified_at, now()), last_login_at = now() WHERE id = $1`,
+          [account.id],
+        );
+      } else {
+        const insAcc = await client.query(
+          channel === 'email'
+            ? `INSERT INTO accounts (primary_role, email, auth_provider, status, email_verified_at, last_login_at)
+               VALUES ('listener', $1, 'otp_only', 'active', now(), now())
+               RETURNING id, primary_role, email, phone_e164, status`
+            : `INSERT INTO accounts (primary_role, phone_e164, auth_provider, status, phone_verified_at, last_login_at)
+               VALUES ('listener', $1, 'otp_only', 'active', now(), now())
+               RETURNING id, primary_role, email, phone_e164, status`,
+          [target],
+        );
+        account = insAcc.rows[0];
+      }
+
+      const lpRes = await client.query(
+        `SELECT account_id, display_alias, availability_mode, is_approved
+         FROM listener_profiles
+         WHERE account_id = $1
+         LIMIT 1`,
+        [account.id],
+      );
+
+      let profile = lpRes.rows[0] || null;
+      if (profile) {
+        if (!profile.is_approved) {
+          throw httpError(403, 'LISTENER_NOT_APPROVED', 'Your listener shift profile is pending supervisor approval.');
+        }
+      } else {
+        const desired = displayNameInput || rec.displayName || `listener-${target.replace(/\W/g, '').slice(-4)}`;
+        const baseAlias = sanitizeListenerSlug(desired);
+        const collision = await client.query(
+          `SELECT account_id FROM listener_profiles WHERE display_alias = $1 LIMIT 1`,
+          [baseAlias],
+        );
+        const finalAlias =
+          collision.rowCount > 0 ? `${baseAlias.slice(0, 26)}-${crypto.randomBytes(2).toString('hex')}` : baseAlias;
+
+        const insLp = await client.query(
+          `INSERT INTO listener_profiles (account_id, display_alias, languages, availability_mode, is_approved)
+           VALUES ($1, $2, ARRAY['hi', 'en'], 'available', TRUE)
+           RETURNING account_id, display_alias, availability_mode, is_approved`,
+          [account.id, finalAlias],
+        );
+        profile = insLp.rows[0];
+      }
+
+      await client.query('COMMIT');
+
+      const shiftStats = await getListenerShiftStats(account.id);
+      return {
+        accountId: account.id,
+        listenerId: profile.display_alias,
+        displayName: displayNameInput || rec.displayName || profile.display_alias,
+        maskedContact: account.email ? maskEmail(account.email) : maskPhone(account.phone_e164) || masked,
+        availabilityMode: profile.availability_mode || 'available',
+        shiftStats,
+      };
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  async function getListenerShiftStats(accountId) {
+    try {
+      const statsRes = await pool.query(
+        `SELECT
+           COUNT(*)::int AS total_sessions,
+           COUNT(*) FILTER (WHERE started_at >= CURRENT_DATE)::int AS sessions_today,
+           COALESCE(SUM(COALESCE(duration_sec, 0)), 0)::int AS total_duration_sec
+         FROM talk_sessions
+         WHERE responder_account_id = $1`,
+        [accountId],
+      );
+      const row = statsRes.rows[0] || {};
+      return {
+        sessionsToday: Number(row.sessions_today || 0),
+        totalSessions: Number(row.total_sessions || 0),
+        totalMinutes: Math.round(Number(row.total_duration_sec || 0) / 60),
+      };
+    } catch {
+      return { sessionsToday: 0, totalSessions: 0, totalMinutes: 0 };
+    }
+  }
+
+  async function getListenerMe(actor) {
+    if (!actor?.accountId) {
+      throw httpError(401, 'NOT_AUTHENTICATED', 'Listener authentication is required.');
+    }
+    const res = await pool.query(
+      `SELECT a.id, a.email, a.phone_e164, a.status,
+              l.display_alias, l.availability_mode, l.is_approved
+       FROM accounts a
+       JOIN listener_profiles l ON l.account_id = a.id
+       WHERE a.id = $1 AND a.primary_role = 'listener'
+       LIMIT 1`,
+      [actor.accountId],
+    );
+    if (res.rowCount === 0) {
+      throw httpError(401, 'NOT_AUTHENTICATED', 'Listener session is no longer valid.');
+    }
+    const r = res.rows[0];
+    if (r.status !== 'active' || !r.is_approved) {
+      throw httpError(403, 'LISTENER_NOT_APPROVED', 'Listener account is inactive or unapproved.');
+    }
+    const shiftStats = await getListenerShiftStats(r.id);
+    return {
+      accountId: r.id,
+      listenerId: r.display_alias,
+      displayName: actor.displayName || r.display_alias,
+      maskedContact: r.email ? maskEmail(r.email) : maskPhone(r.phone_e164) || '',
+      availabilityMode: r.availability_mode || 'paused',
+      shiftStats,
+    };
+  }
+
+  async function logoutListener(actor) {
+    await revokeJti(kv, actor.jti, actor.exp);
+    if (actor?.accountId) {
+      await pool
+        .query(`UPDATE listener_profiles SET availability_mode = 'paused', updated_at = now() WHERE account_id = $1`, [
+          actor.accountId,
+        ])
+        .catch(() => {});
+    }
+    if (kv && kv.isOpen !== false && actor?.displayAlias) {
+      await kv.del(`pb:presence:listener:${actor.displayAlias}`).catch(() => {});
+    }
+    return { loggedOut: true };
+  }
+
+  // --------------------------------------------------------------------------
+  // SEEKER ENTRY, STATUS & TRIAGE
+  // --------------------------------------------------------------------------
   async function join(body = {}, { seekerAccountId = null } = {}) {
     const deviceUuid = String(body.device_uuid || '').trim();
     const lang = String(body.lang || 'hi').trim().toLowerCase();
@@ -170,8 +486,6 @@ export function createTalkNowService({ pool, kv, config = env }) {
     try {
       await client.query('BEGIN');
 
-      // When the seeker is signed in via Google OAuth, prefer their saved display_alias
-      // unless they supplied an explicit nickname.
       let signedInAlias = '';
       if (seekerAccountId) {
         const profRes = await client.query(
@@ -276,7 +590,6 @@ export function createTalkNowService({ pool, kv, config = env }) {
       let caseRow = openCaseRes.rows[0] || null;
 
       if (!caseRow) {
-        // Enforce 24h free window when configured (production), unless backed by a captured Talk Anonymously pass
         if (!paidPlan && freeWindowSec > 0 && dev.last_free_session_at) {
           const elapsedSec = Math.floor((Date.now() - new Date(dev.last_free_session_at).getTime()) / 1000);
           if (elapsedSec < freeWindowSec) {
@@ -339,6 +652,7 @@ export function createTalkNowService({ pool, kv, config = env }) {
 
       return {
         case_id: caseRow.id,
+        device_id: dev.id,
         nickname: caseRow.seeker_alias,
         position,
         online_count: online,
@@ -444,36 +758,39 @@ export function createTalkNowService({ pool, kv, config = env }) {
     return { action: 'queue' };
   }
 
-  async function heartbeat(body = {}) {
-    const slug = sanitizeListenerSlug(body.listener_id || 'listener-1');
+  // --------------------------------------------------------------------------
+  // AUTHENTICATED RESPONDER PRESENCE, QUEUE & ACCEPT
+  // --------------------------------------------------------------------------
+  async function heartbeat(body = {}, responder = null) {
+    if (!responder?.accountId) {
+      throw httpError(401, 'NOT_AUTHENTICATED', 'Responder authentication is required.');
+    }
     const rawMode = String(body.availability || 'available').trim().toLowerCase();
     const mode = ['available', 'paused', 'full'].includes(rawMode) ? rawMode : 'available';
 
-    const client = await pool.connect();
-    try {
-      await client.query('BEGIN');
-      const accountId = await ensurePilotListener(client, slug);
-      await client.query(
+    if (responder.role === 'listener') {
+      await pool.query(
         `UPDATE listener_profiles
          SET availability_mode = $2, updated_at = now()
          WHERE account_id = $1`,
-        [accountId, mode],
+        [responder.accountId, mode],
       );
-      await client.query('COMMIT');
-    } catch (err) {
-      await client.query('ROLLBACK').catch(() => {});
-      throw err;
-    } finally {
-      client.release();
-    }
-
-    if (kv && kv.isOpen !== false) {
-      const key = `pb:presence:listener:${slug}`;
-      if (mode === 'available') {
-        await kv.set(key, '1', { EX: 90 }).catch(() => {});
-      } else {
-        await kv.del(key).catch(() => {});
+      if (kv && kv.isOpen !== false && responder.displayAlias) {
+        const key = `pb:presence:listener:${responder.displayAlias}`;
+        if (mode === 'available') {
+          await kv.set(key, '1', { EX: 90 }).catch(() => {});
+        } else {
+          await kv.del(key).catch(() => {});
+        }
       }
+    } else if (responder.role === 'practitioner') {
+      const pracMode = mode === 'available' ? 'available' : 'scheduled_only';
+      await pool.query(
+        `UPDATE practitioner_profiles
+         SET availability_mode = $2, updated_at = now()
+         WHERE account_id = $1 AND verification_stage = 'verified'`,
+        [responder.accountId, pracMode],
+      );
     }
 
     const [onlineCount, queueRes] = await Promise.all([
@@ -521,7 +838,10 @@ export function createTalkNowService({ pool, kv, config = env }) {
     };
   }
 
-  async function accept(body = {}) {
+  async function accept(body = {}, responder = null) {
+    if (!responder?.accountId) {
+      throw httpError(401, 'NOT_AUTHENTICATED', 'Responder authentication is required.');
+    }
     const caseId = String(body.case_id || '').trim();
     const channel = ['chat', 'audio', 'video'].includes(body.channel) ? body.channel : 'chat';
     if (!UUID_RE.test(caseId)) {
@@ -563,12 +883,13 @@ export function createTalkNowService({ pool, kv, config = env }) {
         hardCloseAtSec = plan?.hardCloseAtSec || 1800;
       }
 
-      const responderId = await ensurePilotListener(client, body.listener_id || 'listener-1');
+      const responderId = responder.accountId;
+      const responderRole = responder.role === 'practitioner' ? 'practitioner' : 'listener';
       const sessRes = await client.query(
         `INSERT INTO talk_sessions (case_id, responder_account_id, responder_role, session_kind, channel, wrap_at_sec, hard_close_at_sec)
-         VALUES ($1, $2, 'listener', $3, $4, $5, $6)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
          RETURNING id, wrap_at_sec, hard_close_at_sec`,
-        [caseId, responderId, sessionKind, channel, wrapAtSec, hardCloseAtSec],
+        [caseId, responderId, responderRole, sessionKind, channel, wrapAtSec, hardCloseAtSec],
       );
       const sess = sessRes.rows[0];
 
@@ -597,18 +918,22 @@ export function createTalkNowService({ pool, kv, config = env }) {
     }
   }
 
-  async function getMessages(sessionId) {
+  // --------------------------------------------------------------------------
+  // PARTICIPANT-OWNED EPHEMERAL MESSAGES & SESSION END
+  // --------------------------------------------------------------------------
+  async function getMessages(sessionId, actor = null) {
     if (!UUID_RE.test(String(sessionId || ''))) {
       throw httpError(404, 'SESSION_NOT_FOUND', 'Session not found.');
     }
     const sessRes = await pool.query(
-      `SELECT id, ended_at, duration_sec FROM talk_sessions WHERE id = $1`,
+      `SELECT id, case_id, responder_account_id, ended_at, duration_sec FROM talk_sessions WHERE id = $1`,
       [sessionId],
     );
     if (sessRes.rowCount === 0) {
       throw httpError(404, 'SESSION_NOT_FOUND', 'Session not found.');
     }
     const sess = sessRes.rows[0];
+    assertSessionAccess(sess, actor, { allowAdmin: false });
 
     const msgRes = await pool.query(
       `SELECT id, sender_type, ciphertext_b64, iv_b64, auth_tag_b64, created_at, expires_at
@@ -631,32 +956,31 @@ export function createTalkNowService({ pool, kv, config = env }) {
     };
   }
 
-  async function sendMessage(sessionId, body = {}) {
+  async function sendMessage(sessionId, body = {}, actor = null) {
     if (!UUID_RE.test(String(sessionId || ''))) {
       throw httpError(404, 'SESSION_NOT_FOUND', 'Session not found.');
     }
-    const sender = String(body.sender || '').trim().toLowerCase();
     const text = String(body.body || '').trim().slice(0, 2000);
-    if (!['seeker', 'listener'].includes(sender)) {
-      throw httpError(400, 'VALIDATION_ERROR', 'sender must be "seeker" or "listener".');
-    }
     if (!text) {
       throw httpError(400, 'VALIDATION_ERROR', 'Message body cannot be empty.');
     }
 
     const sessRes = await pool.query(
-      `SELECT id, ended_at FROM talk_sessions WHERE id = $1`,
+      `SELECT id, case_id, responder_account_id, ended_at FROM talk_sessions WHERE id = $1`,
       [sessionId],
     );
     if (sessRes.rowCount === 0) {
       throw httpError(404, 'SESSION_NOT_FOUND', 'Session not found.');
     }
-    if (sessRes.rows[0].ended_at) {
+    const sess = sessRes.rows[0];
+    const enforcedSender = assertSessionAccess(sess, actor, { allowAdmin: false });
+
+    if (sess.ended_at) {
       throw httpError(409, 'SESSION_ENDED', 'This session has already ended.');
     }
 
     const enc = encryptChatBody(text, config);
-    const senderType = sender === 'listener' ? 'responder' : 'seeker';
+    const senderType = enforcedSender === 'listener' ? 'responder' : 'seeker';
     const ins = await pool.query(
       `INSERT INTO session_messages (session_id, sender_type, ciphertext_b64, iv_b64, auth_tag_b64)
        VALUES ($1, $2, $3, $4, $5)
@@ -666,14 +990,14 @@ export function createTalkNowService({ pool, kv, config = env }) {
     const row = ins.rows[0];
     return {
       id: row.id,
-      sender,
+      sender: enforcedSender,
       body: text,
       created_at: row.created_at,
       expires_at: row.expires_at,
     };
   }
 
-  async function endSession(sessionId, body = {}) {
+  async function endSession(sessionId, body = {}, actor = null) {
     if (!UUID_RE.test(String(sessionId || ''))) {
       throw httpError(404, 'SESSION_NOT_FOUND', 'Session not found.');
     }
@@ -683,7 +1007,7 @@ export function createTalkNowService({ pool, kv, config = env }) {
     try {
       await client.query('BEGIN');
       const sessRes = await client.query(
-        `SELECT id, case_id, started_at, ended_at
+        `SELECT id, case_id, responder_account_id, started_at, ended_at
          FROM talk_sessions
          WHERE id = $1
          FOR UPDATE`,
@@ -693,6 +1017,7 @@ export function createTalkNowService({ pool, kv, config = env }) {
         throw httpError(404, 'SESSION_NOT_FOUND', 'Session not found.');
       }
       const sess = sessRes.rows[0];
+      assertSessionAccess(sess, actor, { allowAdmin: true });
 
       const upd = await client.query(
         `UPDATE talk_sessions
@@ -736,6 +1061,11 @@ export function createTalkNowService({ pool, kv, config = env }) {
   }
 
   return {
+    availabilitySummary,
+    sendListenerOtp,
+    verifyListenerOtp,
+    getListenerMe,
+    logoutListener,
     join,
     status,
     triage,

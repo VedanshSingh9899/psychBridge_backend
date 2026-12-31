@@ -380,6 +380,16 @@ export function createAdminRouter(deps = {}) {
   );
 
   router.get(
+    '/bookings',
+    requireAdmin,
+    requireClinicalOrSuper,
+    asyncHandler(async (req, res) => {
+      const data = await service.listBookings(req.query);
+      return res.json({ success: true, data });
+    }),
+  );
+
+  router.get(
     '/audit-logs',
     requireAdmin,
     requireSuperAdmin,

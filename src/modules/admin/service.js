@@ -39,6 +39,7 @@ export const ADMIN_ROLE_POWERS = Object.freeze({
     permissions: Object.freeze([
       'queue:read',
       'registrations:read',
+      'bookings:read',
       'documents:read',
       'documents:review',
       'registrations:decide',
@@ -51,6 +52,7 @@ export const ADMIN_ROLE_POWERS = Object.freeze({
     permissions: Object.freeze([
       'queue:read',
       'registrations:read',
+      'bookings:read',
       'documents:read',
       'documents:review',
       'registrations:decide',
@@ -1530,6 +1532,104 @@ export function createAdminService({ pool, kv, storage, otpDelivery, config = en
     };
   }
 
+  async function listBookings(query = {}) {
+    const allowedStatuses = new Set([
+      'pending_payment',
+      'requested',
+      'confirmed',
+      'in_progress',
+      'completed',
+      'cancelled',
+      'expired',
+      'no_show',
+    ]);
+    const allowedModes = new Set(['online', 'offline', 'at_home']);
+    const status = query.status && allowedStatuses.has(String(query.status)) ? String(query.status) : null;
+    const serviceMode =
+      query.serviceMode && allowedModes.has(String(query.serviceMode)) ? String(query.serviceMode) : null;
+    const search = String(query.q || '').trim().slice(0, 100);
+    const limit = Math.min(100, Math.max(1, Number.parseInt(String(query.limit || '40'), 10) || 40));
+
+    const where = [];
+    const params = [];
+    const pushParam = (val) => {
+      params.push(val);
+      return `$${params.length}`;
+    };
+
+    if (status) where.push(`b.status = ${pushParam(status)}`);
+    if (serviceMode) where.push(`b.service_mode = ${pushParam(serviceMode)}`);
+    if (search) {
+      const p = pushParam(`%${search}%`);
+      where.push(
+        `(COALESCE(p.public_alias, p.full_legal_name, '') ILIKE ${p} OR COALESCE(sp.display_alias, '') ILIKE ${p} OR b.id::text ILIKE ${p})`,
+      );
+    }
+
+    const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
+    const [listRes, summaryRes] = await Promise.all([
+      pool.query(
+        `SELECT b.id, b.practitioner_id, b.seeker_account_id,
+                b.service_mode, b.practitioner_tier,
+                b.scheduled_start_at, b.scheduled_end_at,
+                b.base_fee_inr, b.service_premium_inr, b.fee_inr,
+                b.status, b.payment_status, b.created_at,
+                COALESCE(p.public_alias, p.full_legal_name) AS practitioner_name,
+                p.category AS practitioner_category,
+                COALESCE(sp.display_alias, 'Client') AS seeker_alias
+         FROM consultation_bookings b
+         JOIN practitioner_profiles p ON p.account_id = b.practitioner_id
+         LEFT JOIN seeker_profiles sp ON sp.account_id = b.seeker_account_id
+         ${whereSql}
+         ORDER BY b.created_at DESC
+         LIMIT ${pushParam(limit)}`,
+        params,
+      ),
+      pool.query(
+        `SELECT
+           COUNT(*)::int AS total,
+           COUNT(*) FILTER (WHERE status = 'confirmed')::int AS confirmed,
+           COUNT(*) FILTER (WHERE status IN ('pending_payment', 'requested'))::int AS pending_payment,
+           COUNT(*) FILTER (WHERE status = 'in_progress')::int AS in_progress,
+           COUNT(*) FILTER (WHERE status = 'completed')::int AS completed,
+           COUNT(*) FILTER (WHERE status IN ('cancelled', 'expired', 'no_show'))::int AS cancelled,
+           COALESCE(SUM(fee_inr) FILTER (WHERE payment_status = 'paid'), 0)::int AS paid_volume_inr
+         FROM consultation_bookings`,
+      ),
+    ]);
+
+    const sum = summaryRes.rows[0] || {};
+    return {
+      items: listRes.rows.map((r) => ({
+        id: r.id,
+        practitionerId: r.practitioner_id,
+        practitionerName: r.practitioner_name,
+        practitionerCategory: r.practitioner_category || null,
+        practitionerTier: r.practitioner_tier || 'psychologist',
+        tierLabel: getTierMeta(r.practitioner_tier || 'psychologist').label,
+        seekerAlias: r.seeker_alias || 'Client',
+        serviceMode: r.service_mode,
+        scheduledStartAt: r.scheduled_start_at,
+        scheduledEndAt: r.scheduled_end_at,
+        baseFeeInr: Number(r.base_fee_inr || 0),
+        servicePremiumInr: Number(r.service_premium_inr || 0),
+        totalFeeInr: Number(r.fee_inr || 0),
+        status: r.status,
+        paymentStatus: r.payment_status,
+        createdAt: r.created_at,
+      })),
+      summary: {
+        total: Number(sum.total || 0),
+        confirmed: Number(sum.confirmed || 0),
+        pendingPayment: Number(sum.pending_payment || 0),
+        inProgress: Number(sum.in_progress || 0),
+        completed: Number(sum.completed || 0),
+        cancelled: Number(sum.cancelled || 0),
+        paidVolumeInr: Number(sum.paid_volume_inr || 0),
+      },
+    };
+  }
+
   async function listAuditLogs(query = {}) {
     const limit = Math.min(100, Math.max(1, Number.parseInt(String(query.limit || '40'), 10) || 40));
     const res = await pool.query(
@@ -1560,6 +1660,7 @@ export function createAdminService({ pool, kv, storage, otpDelivery, config = en
     getLiveQueue,
     dismissQueueCase,
     clearStaleQueueCases,
+    listBookings,
     listAuditLogs,
   };
 }

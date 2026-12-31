@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import express from 'express';
 import cors from 'cors';
 import env from './config/env.js';
@@ -10,6 +11,8 @@ import { MESSAGE_TYPES } from './core/socket/protocol.js';
 import logger from './utils/logger.js';
 import { createProfessionalsRouter } from './modules/professionals/routes.js';
 import { createAdminRouter } from './modules/admin/routes.js';
+import { ADMIN_COOKIES } from './modules/admin/service.js';
+import { isJtiRevoked, parseCookies, verifyScopedJwt } from './modules/professionals/tokens.js';
 import { createOAuthHandlers, createOAuthRouter } from './modules/oauth/routes.js';
 import { getGoogleProviderReadiness } from './modules/oauth/config.js';
 import { createSeekersRouter } from './modules/seekers/routes.js';
@@ -67,7 +70,9 @@ const baseCorsOptions = createCorsOptions(env);
 app.use(
   cors({
     ...baseCorsOptions,
-    allowedHeaders: [...new Set([...(baseCorsOptions.allowedHeaders || []), 'If-None-Match'])],
+    allowedHeaders: [
+      ...new Set([...(baseCorsOptions.allowedHeaders || []), 'If-None-Match', 'X-Talk-Token', 'X-Diagnostics-Key']),
+    ],
     exposedHeaders: [...new Set([...(baseCorsOptions.exposedHeaders || []), 'ETag'])],
   }),
 );
@@ -167,6 +172,7 @@ function sendHealthResponse(_req, res) {
           ? 'INLINE'
           : 'DISCONNECTED';
 
+  const isProd = env.NODE_ENV === 'production';
   res.status(200).json({
     success: true,
     status: healthy ? 'ok' : 'degraded',
@@ -176,8 +182,48 @@ function sendHealthResponse(_req, res) {
       postgres: snap.postgres.status,
       worker: workerState,
     },
-    workers: snap.workers,
+    ...(isProd ? {} : { workers: snap.workers }),
     timestamp: snap.timestamp,
+  });
+}
+
+async function requireDiagnosticsAuth(req, res, next) {
+  if (env.NODE_ENV !== 'production') return next();
+
+  const diagKey = String(process.env.DIAGNOSTICS_API_KEY || '').trim();
+  const providedKey = String(req.headers['x-diagnostics-key'] || '').trim();
+  if (diagKey && providedKey) {
+    const a = Buffer.from(diagKey);
+    const b = Buffer.from(providedKey);
+    if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
+      return next();
+    }
+  }
+
+  const cookies = parseCookies(req.headers.cookie);
+  const authHeader = req.headers.authorization || '';
+  const [scheme, bearer] = authHeader.split(' ');
+  const token = (scheme === 'Bearer' && bearer) || cookies[ADMIN_COOKIES.ACCESS] || null;
+  if (token) {
+    try {
+      const decoded = verifyScopedJwt(token, ['admin_session'], env);
+      if (
+        ['coordinator', 'clinical_reviewer', 'super_admin'].includes(decoded.role) &&
+        !(await isJtiRevoked(redisClient, decoded.jti))
+      ) {
+        return next();
+      }
+    } catch {
+      // Fall through to 401
+    }
+  }
+
+  return res.status(401).json({
+    success: false,
+    error: {
+      code: 'NOT_AUTHENTICATED',
+      message: 'Admin authentication is required for internal diagnostic endpoints.',
+    },
   });
 }
 
@@ -191,13 +237,13 @@ if (API_PREFIX) {
   app.head(`${API_PREFIX}/healthz`, (_req, res) => res.status(200).end());
 }
 
-// Detailed health for internal / worker
-app.get(`${API_PREFIX}/health/detailed`, (req, res) => {
+// Detailed health for internal / worker (admin-gated in production)
+app.get(`${API_PREFIX}/health/detailed`, requireDiagnosticsAuth, (req, res) => {
   res.json({ success: true, ...health.snapshot(), uptime: process.uptime() });
 });
 
-// Worker status proxy (via socket or in-process worker state)
-app.get(`${API_PREFIX}/workers/status`, (req, res) => {
+// Worker status proxy (admin-gated in production)
+app.get(`${API_PREFIX}/workers/status`, requireDiagnosticsAuth, (req, res) => {
   const snap = health.snapshot();
   const anyWorkerReady = Object.values(snap.workers || {}).some((w) => w?.status === 'READY');
   res.json({
