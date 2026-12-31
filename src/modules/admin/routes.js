@@ -1,6 +1,6 @@
 // backend/src/modules/admin/routes.js
 // Express router factory mounted at `/api/v1/admin`.
-// Enforces role-based authorization (clinical_reviewer / super_admin),
+// Enforces 3-tier admin role-based authorization (coordinator / clinical_reviewer / super_admin),
 // dedicated HttpOnly SameSite=Strict admin cookies + double-submit CSRF guard,
 // and isolated rate limits.
 
@@ -21,7 +21,24 @@ import { isJtiRevoked, parseCookies, verifyScopedJwt } from '../professionals/to
 import { httpError } from '../professionals/validators.js';
 import { ADMIN_COOKIES, createAdminService } from './service.js';
 
-const ALLOWED_ADMIN_ROLES = new Set(['clinical_reviewer', 'super_admin']);
+const ALLOWED_ADMIN_ROLES = new Set(['coordinator', 'clinical_reviewer', 'super_admin']);
+const CLINICAL_OR_SUPER_ROLES = new Set(['clinical_reviewer', 'super_admin']);
+const SUPER_ADMIN_ONLY_ROLES = new Set(['super_admin']);
+
+function createRequireAdminRoles(allowedRoles) {
+  return (req, _res, next) => {
+    if (!req.actor || !allowedRoles.has(req.actor.role)) {
+      return next(
+        httpError(
+          403,
+          'INSUFFICIENT_ADMIN_ROLE',
+          `This admin action requires one of the following roles: ${[...allowedRoles].join(', ')}.`,
+        ),
+      );
+    }
+    return next();
+  };
+}
 
 function asyncHandler(fn) {
   return (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
@@ -146,6 +163,8 @@ export function createAdminRouter(deps = {}) {
   router.use(securityHeadersMiddleware);
 
   const requireAdmin = createRequireAdmin({ kv, config });
+  const requireClinicalOrSuper = createRequireAdminRoles(CLINICAL_OR_SUPER_ROLES);
+  const requireSuperAdmin = createRequireAdminRoles(SUPER_ADMIN_ONLY_ROLES);
   const csrfGuard = createAdminCsrfGuard(config);
   const loginLimiter = createScopedRateLimiter({ kv, bucket: 'admin-login', max: 20, windowSec: 600, failClosed: true });
   const writeLimiter = createScopedRateLimiter({ kv, bucket: 'admin-write', max: 120, windowSec: 600, failClosed: false });
@@ -228,10 +247,11 @@ export function createAdminRouter(deps = {}) {
     }),
   );
 
-  // ---- Practitioner Registrations & Document Review ----
+  // ---- Practitioner Registrations & Document Review (clinical_reviewer + super_admin) ----
   router.get(
     '/registrations',
     requireAdmin,
+    requireClinicalOrSuper,
     asyncHandler(async (req, res) => {
       const data = await service.listRegistrations(req.query);
       return res.json({ success: true, data });
@@ -241,6 +261,7 @@ export function createAdminRouter(deps = {}) {
   router.get(
     '/registrations/:accountId',
     requireAdmin,
+    requireClinicalOrSuper,
     asyncHandler(async (req, res) => {
       const data = await service.getRegistrationDetail(req.actor, req.params.accountId, requestMeta(req));
       return res.json({ success: true, data });
@@ -251,6 +272,7 @@ export function createAdminRouter(deps = {}) {
     '/registrations/:accountId/decision',
     writeLimiter,
     requireAdmin,
+    requireClinicalOrSuper,
     csrfGuard,
     asyncHandler(async (req, res) => {
       const data = await service.decideRegistration(req.actor, req.params.accountId, req.body, requestMeta(req));
@@ -262,6 +284,7 @@ export function createAdminRouter(deps = {}) {
     '/registrations/:accountId/tier',
     writeLimiter,
     requireAdmin,
+    requireSuperAdmin,
     csrfGuard,
     asyncHandler(async (req, res) => {
       const data = await service.updatePractitionerTier(req.actor, req.params.accountId, req.body, requestMeta(req));
@@ -272,6 +295,7 @@ export function createAdminRouter(deps = {}) {
   router.get(
     '/documents/:docId/download',
     requireAdmin,
+    requireClinicalOrSuper,
     asyncHandler(async (req, res) => {
       const { stream, sizeBytes, mimeType, downloadFilename } = await service.downloadDocument(
         req.actor,
@@ -292,6 +316,7 @@ export function createAdminRouter(deps = {}) {
     '/documents/:docId/review',
     writeLimiter,
     requireAdmin,
+    requireClinicalOrSuper,
     csrfGuard,
     asyncHandler(async (req, res) => {
       const data = await service.reviewDocument(req.actor, req.params.docId, req.body, requestMeta(req));
@@ -303,6 +328,7 @@ export function createAdminRouter(deps = {}) {
     '/registrations/:accountId/documents/approve-all',
     writeLimiter,
     requireAdmin,
+    requireClinicalOrSuper,
     csrfGuard,
     asyncHandler(async (req, res) => {
       const data = await service.approveAllDocuments(req.actor, req.params.accountId, requestMeta(req));
@@ -314,6 +340,7 @@ export function createAdminRouter(deps = {}) {
     '/registrations/:accountId/notify',
     writeLimiter,
     requireAdmin,
+    requireClinicalOrSuper,
     csrfGuard,
     asyncHandler(async (req, res) => {
       const data = await service.notifyPractitioner(req.actor, req.params.accountId, req.body, requestMeta(req));
@@ -333,6 +360,7 @@ export function createAdminRouter(deps = {}) {
   router.get(
     '/audit-logs',
     requireAdmin,
+    requireSuperAdmin,
     asyncHandler(async (req, res) => {
       const data = await service.listAuditLogs(req.query);
       return res.json({ success: true, data });

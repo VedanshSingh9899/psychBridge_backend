@@ -159,6 +159,27 @@ export function createSeekersRouter(deps = {}) {
     }),
   );
 
+  // ---- Seeker Email + Password Login (for password-enabled seeker accounts) ----
+  router.post(
+    '/auth/login/password',
+    authLimiter,
+    asyncHandler(async (req, res) => {
+      const result = await service.loginWithPassword(req.body || {}, requestMeta(req));
+      const csrfToken = setSeekerSessionCookies(res, result.tokens, config);
+      return res.json({
+        success: true,
+        data: {
+          user: result.user,
+          tokens: {
+            accessToken: result.tokens.accessToken,
+            refreshToken: result.tokens.refreshToken,
+          },
+          csrfToken,
+        },
+      });
+    }),
+  );
+
   // ---- Legacy Phone Number Login Aliases (kept for backward compatibility) ----
   router.post(
     '/auth/phone/send-otp',

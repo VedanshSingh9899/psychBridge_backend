@@ -4,6 +4,7 @@
 // for backward compatibility.
 
 import crypto from 'node:crypto';
+import bcrypt from 'bcryptjs';
 import env from '../../config/env.js';
 import {
   generateNumericOtp,
@@ -41,6 +42,11 @@ export {
 
 const ALLOWED_GENDERS = new Set(['any', 'female', 'male', 'nonbinary']);
 const ALLOWED_LANGS = new Set(['hi', 'en']);
+
+// Constant-time dummy bcrypt hash used when a seeker account does not exist or has no password_hash
+const DUMMY_BCRYPT_HASH = '$2b$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy';
+const SEEKER_PASSWORD_MAX_FAILS = 5;
+const SEEKER_PASSWORD_LOCK_SEC = 900; // 15 minutes
 
 const ALIAS_ADJ = [
   'Quiet', 'Warm', 'Gentle', 'Calm', 'Soft', 'Still', 'Clear', 'Kind', 'Steady', 'Bright',
@@ -1145,6 +1151,159 @@ export function createSeekersService({
   }
 
   // --------------------------------------------------------------------------
+  // 2D. SEEKER EMAIL + PASSWORD LOGIN (strictly seeker-only, password_hash required)
+  // --------------------------------------------------------------------------
+  async function loginWithPassword(body = {}, meta = {}) {
+    const email = normalizeSeekerEmail(body?.email ?? body?.identifier);
+    const password = typeof body?.password === 'string' ? body.password : '';
+    if (!email || password.length < 8 || password.length > 128) {
+      throw httpError(400, 'VALIDATION_ERROR', 'Valid email and password (at least 8 characters) are required.');
+    }
+
+    const kvReady = Boolean(kv && kv.isOpen !== false);
+    const emailHash = sha256Hex(email);
+    const lockKey = `pb:seeker:lock:${emailHash}`;
+    const failKey = `pb:seeker:fail:${emailHash}`;
+
+    if (kvReady) {
+      const locked = await kv.get(lockKey);
+      if (locked) {
+        throw httpError(429, 'SEEKER_LOGIN_LOCKED', 'Too many failed login attempts. Try again in 15 minutes.', {
+          retryAfterSec: SEEKER_PASSWORD_LOCK_SEC,
+        });
+      }
+    }
+
+    const accRes = await pool.query(
+      `SELECT id, primary_role, email, phone_e164, password_hash, auth_provider, status,
+              email_verified_at, phone_verified_at, last_login_at, created_at
+       FROM accounts
+       WHERE email = $1 AND primary_role = 'seeker'
+       LIMIT 1`,
+      [email],
+    );
+    const acc = accRes.rows[0] || null;
+    const hashToCheck = acc?.password_hash || DUMMY_BCRYPT_HASH;
+    const passwordOk = await bcrypt.compare(password, hashToCheck);
+
+    if (!acc || !acc.password_hash || !passwordOk) {
+      if (kvReady) {
+        const fails = await kv.incr(failKey);
+        if (fails === 1) await kv.expire(failKey, SEEKER_PASSWORD_LOCK_SEC);
+        if (fails >= SEEKER_PASSWORD_MAX_FAILS) {
+          await kv.set(lockKey, '1', { EX: SEEKER_PASSWORD_LOCK_SEC });
+          await kv.del(failKey);
+        }
+      }
+      await writeAudit(pool, {
+        actorId: acc?.id || null,
+        actorRole: acc?.primary_role || 'anonymous',
+        action: 'SEEKER_PASSWORD_LOGIN_FAILED',
+        targetType: 'account',
+        targetId: acc?.id || null,
+        metadata: { emailHash },
+        meta,
+      }).catch(() => {});
+      throw httpError(401, 'INVALID_CREDENTIALS', 'Invalid email or password.');
+    }
+
+    if (['suspended', 'deactivated'].includes(acc.status)) {
+      throw httpError(403, 'ACCOUNT_INACTIVE', `This user account is ${acc.status}.`);
+    }
+
+    if (kvReady) {
+      await kv.del(failKey);
+      await kv.del(lockKey);
+    }
+
+    const client = await pool.connect();
+    let committed = false;
+    try {
+      await client.query('BEGIN');
+
+      const updRes = await client.query(
+        `UPDATE accounts
+         SET email_verified_at = COALESCE(email_verified_at, now()),
+             status = CASE WHEN status IN ('pending', 'provisional') THEN 'active' ELSE status END,
+             last_login_at = now()
+         WHERE id = $1
+         RETURNING id, primary_role, email, phone_e164, auth_provider, status,
+                   email_verified_at, phone_verified_at, last_login_at, created_at`,
+        [acc.id],
+      );
+      const account = updRes.rows[0] || acc;
+
+      const fallbackAlias = sanitizeDisplayAlias(null, email.split('@')[0]);
+      await client.query(
+        `INSERT INTO seeker_profiles (account_id, display_alias)
+         VALUES ($1, $2)
+         ON CONFLICT (account_id) DO NOTHING`,
+        [account.id, fallbackAlias],
+      );
+      const profRes = await client.query(
+        `SELECT display_alias, preferred_languages, gender_pref, reminders_opt_in
+         FROM seeker_profiles
+         WHERE account_id = $1`,
+        [account.id],
+      );
+      const profile = profRes.rows[0] || {
+        display_alias: fallbackAlias,
+        preferred_languages: ['hi', 'en'],
+        gender_pref: null,
+        reminders_opt_in: false,
+      };
+
+      const tokens = await createSeekerAuthSession(client, {
+        accountId: account.id,
+        email: account.email || null,
+        meta,
+      });
+
+      await writeAudit(client, {
+        actorId: account.id,
+        actorRole: 'seeker',
+        action: 'SEEKER_PASSWORD_LOGIN',
+        targetType: 'account',
+        targetId: account.id,
+        metadata: { channel: 'password' },
+        meta,
+      });
+
+      await client.query('COMMIT');
+      committed = true;
+
+      return {
+        user: {
+          accountId: account.id,
+          role: 'seeker',
+          email: account.email || null,
+          maskedEmail: maskEmail(account.email),
+          maskedPhone: maskPhone(account.phone_e164),
+          authProvider: account.auth_provider,
+          status: account.status,
+          displayAlias: profile.display_alias,
+          preferredLanguages: profile.preferred_languages || ['hi', 'en'],
+          genderPref: profile.gender_pref || null,
+          remindersOptIn: Boolean(profile.reminders_opt_in),
+          emailVerified: Boolean(account.email_verified_at),
+          phoneVerified: Boolean(account.phone_verified_at),
+          ...buildSeekerAvatarFields(profile, config),
+          lastLoginAt: account.last_login_at,
+          createdAt: account.created_at,
+        },
+        tokens,
+      };
+    } catch (err) {
+      if (!committed) {
+        await client.query('ROLLBACK').catch(() => {});
+      }
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  // --------------------------------------------------------------------------
   // 3. AUTHENTICATED SEEKER PROFILE, UPDATE, REFRESH & LOGOUT
   // --------------------------------------------------------------------------
   async function getMe(accountId) {
@@ -1433,6 +1592,7 @@ export function createSeekersService({
     verifyEmailLoginOtp,
     sendLoginOtp,
     verifyLoginOtp,
+    loginWithPassword,
     getMe,
     getMyAvatarMeta,
     openMyAvatarStream,

@@ -101,8 +101,8 @@ export async function runDbInit({
         logger.warn('[db:init] ADMIN_SEED_EMAIL is not a valid email address; skipping admin seed');
       } else if (password.length < 12) {
         logger.warn('[db:init] ADMIN_SEED_PASSWORD must be at least 12 characters; skipping admin seed');
-      } else if (!['super_admin', 'clinical_reviewer'].includes(role)) {
-        logger.warn(`[db:init] ADMIN_SEED_ROLE="${role}" invalid; must be super_admin or clinical_reviewer`);
+      } else if (!['super_admin', 'clinical_reviewer', 'coordinator'].includes(role)) {
+        logger.warn(`[db:init] ADMIN_SEED_ROLE="${role}" invalid; must be super_admin, clinical_reviewer, or coordinator`);
       } else {
         const adminSeedHash = sha256(`${role}:${email}:${password}`);
         let needsAdminSeed = force || bootState.meta.admin_seed_sha256 !== adminSeedHash;

@@ -1,7 +1,6 @@
 // backend/src/modules/admin/service.js
-// Hardened Admin Review & Verification Service (clinical_reviewer / super_admin).
-// Views registered practitioners, OTP verification status, and stored KYC documents,
-// and executes audited Accept / Decline / Request Changes / In-Review decisions.
+// Hardened Admin Review & Verification Service (coordinator / clinical_reviewer / super_admin).
+// Enforces 3-tier admin power separation (ops / mid / max) with audited decisions.
 
 import crypto from 'node:crypto';
 import bcrypt from 'bcryptjs';
@@ -26,7 +25,46 @@ import {
 import { createRefreshTokenPair, revokeJti } from '../professionals/tokens.js';
 import { httpError, normalizeEmail } from '../professionals/validators.js';
 
-const ADMIN_ROLES = new Set(['clinical_reviewer', 'super_admin']);
+export const ADMIN_ROLES = new Set(['coordinator', 'clinical_reviewer', 'super_admin']);
+
+export const ADMIN_ROLE_POWERS = Object.freeze({
+  coordinator: Object.freeze({
+    powerLevel: 'ops',
+    label: 'Coordinator (Ops Power)',
+    permissions: Object.freeze(['queue:read']),
+  }),
+  clinical_reviewer: Object.freeze({
+    powerLevel: 'mid',
+    label: 'Clinical Reviewer (Mid Power)',
+    permissions: Object.freeze([
+      'queue:read',
+      'registrations:read',
+      'documents:read',
+      'documents:review',
+      'registrations:decide',
+      'registrations:notify',
+    ]),
+  }),
+  super_admin: Object.freeze({
+    powerLevel: 'max',
+    label: 'Super Admin (Max / All Powers)',
+    permissions: Object.freeze([
+      'queue:read',
+      'registrations:read',
+      'documents:read',
+      'documents:review',
+      'registrations:decide',
+      'registrations:notify',
+      'registrations:suspend',
+      'registrations:tier',
+      'audit_logs:read',
+    ]),
+  }),
+});
+
+export function getAdminRoleMeta(role) {
+  return ADMIN_ROLE_POWERS[role] || ADMIN_ROLE_POWERS.coordinator;
+}
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 // Constant-time dummy bcrypt hash (10 rounds) used when an email is not found so login timing doesn't enumerate admins
 const DUMMY_BCRYPT_HASH = '$2b$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy';
@@ -125,7 +163,7 @@ export function createAdminService({ pool, kv, storage, otpDelivery, config = en
     const res = await pool.query(
       `SELECT id, primary_role, email, password_hash, status, last_login_at
        FROM accounts
-       WHERE email = $1 AND primary_role IN ('clinical_reviewer', 'super_admin')
+       WHERE email = $1 AND primary_role IN ('coordinator', 'clinical_reviewer', 'super_admin')
        LIMIT 1`,
       [email],
     );
@@ -181,11 +219,14 @@ export function createAdminService({ pool, kv, storage, otpDelivery, config = en
       meta,
     });
 
+    const roleMeta = getAdminRoleMeta(acc.primary_role);
     return {
       admin: {
         accountId: acc.id,
         email: acc.email,
         role: acc.primary_role,
+        powerLevel: roleMeta.powerLevel,
+        permissions: [...roleMeta.permissions],
         status: acc.status,
       },
       tokens,
@@ -288,15 +329,18 @@ export function createAdminService({ pool, kv, storage, otpDelivery, config = en
     const res = await pool.query(
       `SELECT id, email, primary_role, status, last_login_at, created_at
        FROM accounts
-       WHERE id = $1 AND primary_role IN ('clinical_reviewer', 'super_admin')`,
+       WHERE id = $1 AND primary_role IN ('coordinator', 'clinical_reviewer', 'super_admin')`,
       [accountId],
     );
     if (res.rowCount === 0) throw httpError(404, 'ADMIN_NOT_FOUND', 'Admin account not found.');
     const r = res.rows[0];
+    const roleMeta = getAdminRoleMeta(r.primary_role);
     return {
       accountId: r.id,
       email: r.email,
       role: r.primary_role,
+      powerLevel: roleMeta.powerLevel,
+      permissions: [...roleMeta.permissions],
       status: r.status,
       lastLoginAt: r.last_login_at,
       createdAt: r.created_at,
@@ -876,6 +920,14 @@ export function createAdminService({ pool, kv, storage, otpDelivery, config = en
         400,
         'INVALID_DECISION',
         'decision must be one of: approve, decline, request_changes, in_review, call_scheduled, suspend.',
+      );
+    }
+
+    if (decision === 'suspended' && actor.role !== 'super_admin') {
+      throw httpError(
+        403,
+        'INSUFFICIENT_ADMIN_ROLE',
+        'Only super_admin can suspend practitioner accounts.',
       );
     }
 

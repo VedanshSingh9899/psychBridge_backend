@@ -1,5 +1,5 @@
 // backend/src/scripts/createAdmin.js
-// CLI helper to create or update an active super_admin or clinical_reviewer account.
+// CLI helper to create or update an active super_admin, clinical_reviewer, or coordinator account.
 // Usage:
 //   npm run create-admin -- --email admin@psycbridge.in --password "YourStrongPassword123!" --role super_admin
 
@@ -39,8 +39,8 @@ async function main() {
     console.error('Error: Admin password must be at least 12 characters (--password <pw> or ADMIN_SEED_PASSWORD).');
     process.exit(1);
   }
-  if (!['super_admin', 'clinical_reviewer'].includes(role)) {
-    console.error('Error: --role must be "super_admin" or "clinical_reviewer".');
+  if (!['super_admin', 'clinical_reviewer', 'coordinator'].includes(role)) {
+    console.error('Error: --role must be "super_admin", "clinical_reviewer", or "coordinator".');
     process.exit(1);
   }
 
