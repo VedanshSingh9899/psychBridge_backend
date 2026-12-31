@@ -16,7 +16,13 @@ import { createSeekersRouter } from './modules/seekers/routes.js';
 import { sendConditionalJson } from './modules/seekers/etag.js';
 import { createTalkNowRouter } from './modules/talkNow/routes.js';
 import { createBookingsRouter } from './modules/bookings/routes.js';
+import { createBookingsService } from './modules/bookings/service.js';
 import { createPaymentsRouter } from './modules/payments/routes.js';
+import { createVideoRouter } from './modules/video/routes.js';
+import { createVideoService } from './modules/video/service.js';
+import { getPool } from './core/pgManager.js';
+import { closeSharedBullmqResources } from './worker/bullmqConnection.js';
+import { getDefaultBookingVideoScheduler } from './worker/queues/bookingVideo.queue.js';
 import {
   createCorsOptions,
   createScopedRateLimiter,
@@ -104,12 +110,39 @@ app.get(`${API_PREFIX}/auth/google/callback`, googleAliasLimiter, (req, res, nex
   getGoogleAliasHandlers().callbackHandler(req, res, next),
 );
 
+const sharedBookingVideoScheduler = getDefaultBookingVideoScheduler(env);
+const sharedVideoService = createVideoService({
+  pool: getPool(),
+  config: env,
+  jobScheduler: sharedBookingVideoScheduler,
+});
+const sharedBookingsService = createBookingsService({
+  pool: getPool(),
+  config: env,
+  videoService: sharedVideoService,
+  jobScheduler: sharedBookingVideoScheduler,
+});
+
 app.use(`${API_PREFIX}/api/v1/professionals`, createProfessionalsRouter());
 app.use(`${API_PREFIX}/api/v1/admin`, createAdminRouter());
 app.use(`${API_PREFIX}/api/v1/oauth`, createOAuthRouter());
 app.use(`${API_PREFIX}/api/v1/seekers`, createSeekersRouter());
-app.use(`${API_PREFIX}/api/v1/bookings`, createBookingsRouter());
-app.use(`${API_PREFIX}/api/v1/payments`, createPaymentsRouter());
+app.use(
+  `${API_PREFIX}/api/v1/bookings`,
+  createBookingsRouter({
+    service: sharedBookingsService,
+    videoService: sharedVideoService,
+    jobScheduler: sharedBookingVideoScheduler,
+  }),
+);
+app.use(
+  `${API_PREFIX}/api/v1/video`,
+  createVideoRouter({
+    service: sharedVideoService,
+    jobScheduler: sharedBookingVideoScheduler,
+  }),
+);
+app.use(`${API_PREFIX}/api/v1/payments`, createPaymentsRouter({ bookingsService: sharedBookingsService }));
 app.use(`${API_PREFIX}/api/v1`, createTalkNowRouter());
 
 app.get(`/`, (req, res) => {
@@ -124,13 +157,14 @@ app.get(`/`, (req, res) => {
 function sendHealthResponse(_req, res) {
   const snap = health.snapshot();
   const healthy = snap.redis.status === 'CONNECTED' && snap.postgres.status === 'CONNECTED';
+  const hasReadyInProcessWorker = Object.values(snap.workers || {}).some((w) => w?.status === 'READY');
   const workerState =
-    env.KYC_WORKER_MODE === 'inline'
-      ? 'INLINE'
-      : snap.socket.workerConnected
-        ? 'CONNECTED'
-        : snap.workers?.['kyc-document-worker']?.status === 'READY'
-          ? 'IN_PROCESS'
+    snap.socket.workerConnected
+      ? 'CONNECTED'
+      : hasReadyInProcessWorker
+        ? 'IN_PROCESS'
+        : env.KYC_WORKER_MODE === 'inline' && !env.BOOKING_WORKER_ENABLED
+          ? 'INLINE'
           : 'DISCONNECTED';
 
   res.status(200).json({
@@ -165,11 +199,12 @@ app.get(`${API_PREFIX}/health/detailed`, (req, res) => {
 // Worker status proxy (via socket or in-process worker state)
 app.get(`${API_PREFIX}/workers/status`, (req, res) => {
   const snap = health.snapshot();
+  const anyWorkerReady = Object.values(snap.workers || {}).some((w) => w?.status === 'READY');
   res.json({
     success: true,
     workerMode: env.KYC_WORKER_MODE,
-    workerConnected:
-      snap.socket.workerConnected || snap.workers?.['kyc-document-worker']?.status === 'READY',
+    bookingWorkerEnabled: Boolean(env.BOOKING_WORKER_ENABLED),
+    workerConnected: snap.socket.workerConnected || anyWorkerReady,
     lastHeartbeat: snap.socket.lastHeartbeat,
     workers: snap.workers,
     socket: snap.socket,
@@ -221,7 +256,7 @@ function shouldConnectWorkerSocket() {
   if (process.env.WORKER_SOCKET_ENABLED === 'true') return true;
   if (process.env.WORKER_SOCKET_ENABLED === 'false') return false;
   // Connect TCP socket only when running API-only with an external BullMQ worker service
-  return env.START_MODE === 'api' && env.KYC_WORKER_MODE === 'queue';
+  return env.START_MODE === 'api' && (env.KYC_WORKER_MODE === 'queue' || Boolean(env.BOOKING_WORKER_ENABLED));
 }
 
 function initSocketClient() {
@@ -396,6 +431,7 @@ async function gracefulShutdown(signal = 'SIGTERM', { exit = true } = {}) {
     logger.warn(`[app] socket shutdown error: ${e.message}`);
   }
 
+  await closeSharedBullmqResources().catch((e) => logger.warn(`[app] bullmq shutdown error: ${e.message}`));
   await shutdownRedis().catch((e) => logger.warn(`[app] redis shutdown error: ${e.message}`));
   await shutdownPostgres().catch((e) => logger.warn(`[app] pg shutdown error: ${e.message}`));
 

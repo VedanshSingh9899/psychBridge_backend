@@ -20,7 +20,7 @@ import {
   requestMeta,
   securityHeadersMiddleware,
 } from './middleware.js';
-import { createProfessionalsService } from './service.js';
+import { createProfessionalsService, resolveAllowedFrontendOrigin } from './service.js';
 import {
   clearAuthCookies,
   COOKIES,
@@ -28,6 +28,7 @@ import {
   parseCookies,
   setOnboardingCookies,
   setSessionCookies,
+  signOnboardingToken,
   verifyScopedJwt,
 } from './tokens.js';
 
@@ -91,6 +92,8 @@ export function createProfessionalsRouter(deps = {}) {
         data: {
           draftId: result.draftId,
           resumed: result.resumed,
+          temporary: result.temporary,
+          expiresAtIso: result.expiresAtIso || null,
           verification: result.verification,
           folderPreview: result.folderPreview,
           maskedPhone: result.maskedPhone,
@@ -117,6 +120,51 @@ export function createProfessionalsRouter(deps = {}) {
     }),
   );
 
+  // Auto-save Steps 3-5 progress to temporary Redis draft (ZERO PostgreSQL writes until final submit)
+  router.put(
+    '/register/draft',
+    writeLimiter,
+    requireOnboardingOrSession,
+    csrfGuard,
+    asyncHandler(async (req, res) => {
+      const data = await service.saveDraftProgress(req.actor.accountId, req.body, requestMeta(req));
+      return res.json({ success: true, data });
+    }),
+  );
+
+  // Resume a saved temporary draft (after accidental logoff / cookie loss / switching device) via OTP or magic link
+  router.post(
+    '/register/draft/resume/send-otp',
+    otpLimiter,
+    asyncHandler(async (req, res) => {
+      const data = await service.sendResumeDraftOtp(req.body, requestMeta(req));
+      return res.json({ success: true, data });
+    }),
+  );
+
+  router.post(
+    '/register/draft/resume/verify',
+    authLimiter,
+    asyncHandler(async (req, res) => {
+      const result = await service.verifyResumeDraftOtp(req.body, requestMeta(req));
+      const csrfToken = setOnboardingCookies(res, result.onboardingToken, config);
+      return res.json({
+        success: true,
+        data: {
+          resumed: result.resumed,
+          isDraftResume: true,
+          draftId: result.draftId,
+          verificationStage: result.verificationStage,
+          currentStep: result.currentStep,
+          expiresAtIso: result.expiresAtIso,
+          user: result.user,
+          onboardingToken: result.onboardingToken,
+          csrfToken,
+        },
+      });
+    }),
+  );
+
   // ---- Step 2: Email (mandatory for submit — 6-digit OTP + link) & Mobile (optional) OTP ----
   router.post(
     '/otp/send',
@@ -140,33 +188,43 @@ export function createProfessionalsRouter(deps = {}) {
     }),
   );
 
-  // Single-use Email Verification Link (GET for direct email click, POST for SPA/API)
+  // Single-use Email Verification Link (GET redirects browser back to frontend, POST/format=json returns JSON)
   router.get(
     '/verify-email',
     authLimiter,
     asyncHandler(async (req, res) => {
-      const wantsHtml = String(req.headers.accept || '').includes('text/html') && req.query.format !== 'json';
+      const format = String(req.query.format || '').trim().toLowerCase();
+      const wantsRedirect =
+        format !== 'json' &&
+        (format === 'redirect' || String(req.headers.accept || '').includes('text/html'));
+
       try {
-        const data = await service.verifyEmailByLinkToken(req.query.token, requestMeta(req));
-        if (wantsHtml) {
-          const safeEmail = String(data.maskedEmail || '').replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
-          const registerUrl = `${(config.APP_PUBLIC_URL || 'http://localhost:3001').replace(/\/+$/, '')}/professional/register`;
-          const safeUrl = registerUrl.replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
-          res.setHeader('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'");
-          res.setHeader('Content-Type', 'text/html; charset=utf-8');
-          return res.status(200).send(
-            `<!doctype html><html><head><meta charset="utf-8"><title>Email Verified — psycBridge</title></head><body style="font-family:Inter,Arial,sans-serif;background:#F6F8FA;color:#0A2540;padding:48px 16px;"><div style="max-width:440px;margin:0 auto;background:#fff;border:1px solid #E2E8F0;border-radius:12px;padding:28px;"><p style="color:#0F5257;font-weight:700;font-size:13px;margin:0 0 8px;">psycBridge Practitioner Portal</p><h1 style="font-size:20px;margin:0 0 10px;">Email address verified</h1><p style="font-size:14px;color:#475569;line-height:1.5;margin:0 0 18px;">Your email (${safeEmail}) has been confirmed. You may return to your registration tab or continue directly below.</p><a href="${safeUrl}" style="display:inline-block;background:#0F5257;color:#ffffff;text-decoration:none;font-size:13px;font-weight:600;padding:10px 18px;border-radius:8px;">Return to Registration →</a></div></body></html>`,
-          );
+        const result = await service.verifyEmailByLinkToken(req.query.token, requestMeta(req));
+        const { _tempDraftId, returnOrigin, mode, ...publicData } = result;
+
+        if (wantsRedirect) {
+          if (_tempDraftId) {
+            const { token: onboardingToken } = signOnboardingToken({ accountId: _tempDraftId }, config);
+            setOnboardingCookies(res, onboardingToken, config);
+          }
+          const targetOrigin = resolveAllowedFrontendOrigin(returnOrigin, config);
+          const params = new URLSearchParams(mode === 'resume' ? { draftResumed: '1' } : { emailVerified: '1' });
+          if (publicData.maskedEmail) params.set('email', publicData.maskedEmail);
+          return res.redirect(302, `${targetOrigin}/professional/register?${params.toString()}`);
         }
-        return res.json({ success: true, data });
+        return res.json({ success: true, data: publicData });
       } catch (err) {
-        if (wantsHtml) {
-          const safeMsg = String(err.message || 'Verification failed.').replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
-          res.setHeader('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'");
-          res.setHeader('Content-Type', 'text/html; charset=utf-8');
-          return res.status(err.statusCode || 400).send(
-            `<!doctype html><html><head><meta charset="utf-8"><title>Verification Failed — psycBridge</title></head><body style="font-family:Inter,Arial,sans-serif;background:#F6F8FA;color:#0A2540;padding:48px 16px;"><div style="max-width:440px;margin:0 auto;background:#fff;border:1px solid #FECACA;border-radius:12px;padding:28px;"><p style="color:#B91C1C;font-weight:700;font-size:13px;margin:0 0 8px;">Verification Failed</p><p style="font-size:14px;color:#334155;margin:0;">${safeMsg}</p></div></body></html>`,
-          );
+        if (wantsRedirect) {
+          const targetOrigin = resolveAllowedFrontendOrigin(err?.returnOrigin, config);
+          if (err?.code === 'EMAIL_ALREADY_VERIFIED') {
+            const params = new URLSearchParams({ emailVerified: 'already' });
+            if (err.maskedEmail) params.set('email', err.maskedEmail);
+            return res.redirect(302, `${targetOrigin}/professional/register?${params.toString()}`);
+          }
+          const params = new URLSearchParams({
+            emailVerifyError: err?.code || 'INVALID_VERIFICATION_LINK',
+          });
+          return res.redirect(302, `${targetOrigin}/professional/register?${params.toString()}`);
         }
         throw err;
       }
@@ -177,8 +235,9 @@ export function createProfessionalsRouter(deps = {}) {
     '/verify-email',
     authLimiter,
     asyncHandler(async (req, res) => {
-      const data = await service.verifyEmailByLinkToken(req.body?.token, requestMeta(req));
-      return res.json({ success: true, data });
+      const result = await service.verifyEmailByLinkToken(req.body?.token, requestMeta(req));
+      const { _tempDraftId: _tid, returnOrigin: _ro, ...publicData } = result;
+      return res.json({ success: true, data: publicData });
     }),
   );
 
@@ -332,7 +391,7 @@ export function createProfessionalsRouter(deps = {}) {
     '/login/send-otp',
     otpLimiter,
     asyncHandler(async (req, res) => {
-      const data = await service.sendLoginOtp(req.body);
+      const data = await service.sendLoginOtp(req.body, requestMeta(req));
       return res.json({ success: true, data });
     }),
   );
@@ -341,15 +400,30 @@ export function createProfessionalsRouter(deps = {}) {
     '/login/verify-otp',
     authLimiter,
     asyncHandler(async (req, res) => {
-      const { user, tokens } = await service.verifyLoginOtp(req.body, requestMeta(req));
-      const csrfToken = setSessionCookies(res, tokens, config);
+      const result = await service.verifyLoginOtp(req.body, requestMeta(req));
+      if (result.isDraftResume) {
+        const csrfToken = setOnboardingCookies(res, result.onboardingToken, config);
+        return res.json({
+          success: true,
+          data: {
+            isDraftResume: true,
+            draftId: result.draftId,
+            currentStep: result.currentStep,
+            expiresAtIso: result.expiresAtIso,
+            user: result.user,
+            onboardingToken: result.onboardingToken,
+            csrfToken,
+          },
+        });
+      }
+      const csrfToken = setSessionCookies(res, result.tokens, config);
       return res.json({
         success: true,
         data: {
-          user,
+          user: result.user,
           tokens: {
-            accessToken: tokens.accessToken,
-            refreshToken: tokens.refreshToken,
+            accessToken: result.tokens.accessToken,
+            refreshToken: result.tokens.refreshToken,
           },
           csrfToken,
         },
@@ -473,6 +547,10 @@ export function createProfessionalsRouter(deps = {}) {
         ...(err?.processingDocuments ? { processingDocuments: err.processingDocuments } : {}),
         ...(err?.attemptsRemaining !== undefined ? { attemptsRemaining: err.attemptsRemaining } : {}),
         ...(err?.retryAfterSec !== undefined ? { retryAfterSec: err.retryAfterSec } : {}),
+        ...(err?.draftResumeAvailable !== undefined ? { draftResumeAvailable: err.draftResumeAvailable } : {}),
+        ...(err?.channel ? { channel: err.channel } : {}),
+        ...(err?.maskedTarget ? { maskedTarget: err.maskedTarget } : {}),
+        ...(err?.expiresInSec !== undefined ? { expiresInSec: err.expiresInSec } : {}),
       },
     });
   });

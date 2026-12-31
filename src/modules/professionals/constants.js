@@ -36,6 +36,10 @@ export const CONSULTATION_MODES = new Set([
 export const CLIENT_SERVICE_MODES = Object.freeze(['online', 'offline', 'at_home']);
 export const CLIENT_SERVICE_MODE_SET = new Set(CLIENT_SERVICE_MODES);
 
+// Practitioner-facing service modes (includes 'hybrid', stored as-is)
+export const PROFESSIONAL_SERVICE_MODES = Object.freeze(['online', 'offline', 'hybrid', 'at_home']);
+export const PROFESSIONAL_SERVICE_MODE_SET = new Set(PROFESSIONAL_SERVICE_MODES);
+
 export const DEFAULT_AT_HOME_SURCHARGE_INR = 1000;
 export const GOLD_MIN_EXPERIENCE_YEARS = 5;
 
@@ -134,6 +138,38 @@ export function normalizeClientServiceModes({ serviceModes, consultationMode, ti
 
   // Deterministic order: online, offline, at_home
   return CLIENT_SERVICE_MODES.filter((mode) => result.has(mode) && (mode !== 'at_home' || isGold));
+}
+
+/**
+ * Normalizes practitioner service modes while preserving 'hybrid' as stored.
+ * Used for practitioner-facing and admin-facing reads/writes (NOT client booking APIs).
+ */
+export function normalizeProfessionalServiceModes({ serviceModes, consultationMode, tier = 'psychologist' } = {}) {
+  const isGold = tier === 'psychologist_gold';
+  const result = new Set();
+
+  if (Array.isArray(serviceModes) && serviceModes.length > 0) {
+    for (const raw of serviceModes) {
+      const m = String(raw || '').trim().toLowerCase();
+      if (m === 'online' || m === 'online_video' || m === 'online_chat_audio') result.add('online');
+      else if (m === 'offline' || m === 'in_person') result.add('offline');
+      else if (m === 'hybrid') result.add('hybrid');
+      else if (m === 'at_home' && isGold) result.add('at_home');
+    }
+  } else if (consultationMode) {
+    const cm = String(consultationMode).trim().toLowerCase();
+    if (cm === 'online' || cm === 'online_video' || cm === 'online_chat_audio') result.add('online');
+    else if (cm === 'offline' || cm === 'in_person') result.add('offline');
+    else if (cm === 'hybrid') result.add('hybrid');
+    else if (cm === 'at_home') result.add(isGold ? 'at_home' : 'online');
+  }
+
+  if (result.size === 0) {
+    result.add('online');
+  }
+
+  // Deterministic order: online, offline, hybrid, at_home
+  return PROFESSIONAL_SERVICE_MODES.filter((mode) => result.has(mode) && (mode !== 'at_home' || isGold));
 }
 
 export const PRACTICE_SETTINGS = new Set([

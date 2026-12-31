@@ -18,7 +18,7 @@ import logger from './utils/logger.js';
 const ROOT_DIR = path.resolve(import.meta.dirname, '..');
 let embeddedRedisChild = null;
 let embeddedPgStarted = false;
-let inProcessKycWorker = null;
+const inProcessWorkers = new Map();
 let shuttingDown = false;
 
 function shouldStartEmbeddedServices() {
@@ -108,32 +108,45 @@ function ensureStorageDirectories() {
   }
 }
 
-async function startInProcessKycWorker() {
-  if (shuttingDown || inProcessKycWorker) return;
+async function startInProcessWorker(def) {
+  if (shuttingDown || inProcessWorkers.has(def.name)) return;
   try {
-    const { kycDocumentWorkerDef } = await import('./worker/workers/kycDocument.worker.js');
-    if (shuttingDown || inProcessKycWorker) return;
-    const instance = kycDocumentWorkerDef.create();
-    await instance.start({ url: env.REDIS_URL });
-    inProcessKycWorker = instance;
-    health.setWorkerStatus(kycDocumentWorkerDef.name, WORKER_STATUS.READY);
-    logger.info('[launcher] in-process kyc-document-worker ready');
+    const { getWorkerConnectionOptions } = await import('./worker/bullmqConnection.js');
+    if (shuttingDown || inProcessWorkers.has(def.name)) return;
+    const instance = def.create();
+    await instance.start(getWorkerConnectionOptions(env));
+    inProcessWorkers.set(def.name, instance);
+    health.setWorkerStatus(def.name, WORKER_STATUS.READY);
+    logger.info(`[launcher] in-process ${def.name} ready`);
   } catch (err) {
-    logger.warn(`[launcher] in-process kyc-document-worker start deferred: ${err.message}`);
-    health.setWorkerStatus('kyc-document-worker', WORKER_STATUS.UNAVAILABLE, err.message);
+    logger.warn(`[launcher] in-process ${def.name} start deferred: ${err.message}`);
+    health.setWorkerStatus(def.name, WORKER_STATUS.UNAVAILABLE, err.message);
   }
 }
 
-function attachInProcessKycWorkerWhenRedisReady() {
-  // Only needed when KYC_WORKER_MODE=queue; inline mode handles KYC uploads directly with zero BullMQ overhead.
-  if (env.KYC_WORKER_MODE !== 'queue') {
+async function startInProcessWorkers() {
+  if (shuttingDown) return;
+  if (env.KYC_WORKER_MODE === 'queue' && !inProcessWorkers.has('kyc-document-worker')) {
+    const { kycDocumentWorkerDef } = await import('./worker/workers/kycDocument.worker.js');
+    await startInProcessWorker(kycDocumentWorkerDef);
+  }
+  if (env.BOOKING_WORKER_ENABLED && !inProcessWorkers.has('booking-video-worker')) {
+    const { bookingVideoWorkerDef } = await import('./worker/workers/bookingVideo.worker.js');
+    await startInProcessWorker(bookingVideoWorkerDef);
+  }
+}
+
+function attachInProcessWorkersWhenRedisReady() {
+  const needsKycWorker = env.KYC_WORKER_MODE === 'queue';
+  const needsBookingWorker = Boolean(env.BOOKING_WORKER_ENABLED);
+  if (!needsKycWorker && !needsBookingWorker) {
     return;
   }
 
   // Defer worker startup slightly so the API handles immediate post-cold-start traffic at full CPU
   const trigger = () => {
-    if (shuttingDown || inProcessKycWorker || !health.isRedisAvailable()) return;
-    void startInProcessKycWorker();
+    if (shuttingDown || !health.isRedisAvailable()) return;
+    void startInProcessWorkers();
   };
 
   if (health.isRedisAvailable()) {
@@ -142,7 +155,7 @@ function attachInProcessKycWorkerWhenRedisReady() {
   }
 
   health.on('change', (snap) => {
-    if (snap.redis.status === 'CONNECTED' && !inProcessKycWorker && !shuttingDown) {
+    if (snap.redis.status === 'CONNECTED' && !shuttingDown) {
       trigger();
     }
   });
@@ -169,9 +182,9 @@ async function boot() {
     if (shuttingDown) return;
     shuttingDown = true;
     logger.info(`[launcher] shutting down (${signal})`);
-    if (inProcessKycWorker) {
-      await inProcessKycWorker.stop().catch((e) => logger.warn(`[launcher] worker stop error: ${e.message}`));
-      inProcessKycWorker = null;
+    for (const [name, instance] of [...inProcessWorkers.entries()]) {
+      inProcessWorkers.delete(name);
+      await instance.stop().catch((e) => logger.warn(`[launcher] ${name} stop error: ${e.message}`));
     }
     await gracefulShutdown(signal, { exit: false }).catch((e) =>
       logger.warn(`[launcher] app shutdown error: ${e.message}`),
@@ -183,16 +196,19 @@ async function boot() {
   process.on('SIGTERM', () => void shutdown('SIGTERM'));
   process.on('SIGINT', () => void shutdown('SIGINT'));
 
-  const connectExternalWorkerSocket = mode === 'api' && env.KYC_WORKER_MODE === 'queue';
+  const connectExternalWorkerSocket =
+    mode === 'api' && (env.KYC_WORKER_MODE === 'queue' || Boolean(env.BOOKING_WORKER_ENABLED));
 
   // Start HTTP server immediately while PG + Redis pools connect in parallel
   await startServer({ connectWorkerSocket: connectExternalWorkerSocket });
 
   if (mode === 'all') {
-    attachInProcessKycWorkerWhenRedisReady();
+    attachInProcessWorkersWhenRedisReady();
   }
 
-  logger.info(`[launcher] boot ready in ${Date.now() - bootStart}ms (mode=${mode}, kycWorker=${env.KYC_WORKER_MODE})`);
+  logger.info(
+    `[launcher] boot ready in ${Date.now() - bootStart}ms (mode=${mode}, kycWorker=${env.KYC_WORKER_MODE}, bookingWorker=${Boolean(env.BOOKING_WORKER_ENABLED)})`,
+  );
 }
 
 boot().catch((err) => {

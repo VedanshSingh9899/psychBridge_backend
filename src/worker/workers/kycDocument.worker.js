@@ -22,6 +22,7 @@ import {
 } from '../../utils/fileSecurity.js';
 import logger from '../../utils/logger.js';
 import { BaseWorker } from '../base.js';
+import { getSharedBullmqProducerConnection, registerBullmqClosable } from '../bullmqConnection.js';
 
 export const KYC_QUEUE_NAME = 'kyc-documents';
 
@@ -203,10 +204,11 @@ export async function processKycDocumentJob(jobData, deps = {}) {
 }
 
 let cachedQueue = null;
-async function getBullQueue(redisUrl) {
+async function getBullQueue(config = env) {
   if (!cachedQueue) {
     const { Queue } = await import('bullmq');
-    cachedQueue = new Queue(KYC_QUEUE_NAME, { connection: { url: redisUrl } });
+    const connection = await getSharedBullmqProducerConnection(config);
+    cachedQueue = registerBullmqClosable(new Queue(KYC_QUEUE_NAME, { connection }));
   }
   return cachedQueue;
 }
@@ -217,7 +219,7 @@ async function getBullQueue(redisUrl) {
  */
 export async function enqueueKycDocumentJob(jobData, { mode = env.KYC_WORKER_MODE, pool, storage, config = env } = {}) {
   if (mode === 'queue') {
-    const queue = await getBullQueue(config.REDIS_URL);
+    const queue = await getBullQueue(config);
     const job = await queue.add('process-kyc-doc', jobData, {
       attempts: 3,
       backoff: { type: 'exponential', delay: 2000 },

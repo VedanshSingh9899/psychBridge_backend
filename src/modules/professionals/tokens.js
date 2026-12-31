@@ -36,12 +36,26 @@ export function parseCookies(cookieHeader) {
   return out;
 }
 
+function parseExpiryMs(raw, fallbackMs = 48 * 60 * 60 * 1000) {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) return Math.round(raw * 1000);
+  const s = String(raw || '').trim().toLowerCase();
+  const match = s.match(/^(\d+)\s*([smhd]?)$/);
+  if (!match) return fallbackMs;
+  const num = Number(match[1]);
+  if (!Number.isFinite(num) || num <= 0) return fallbackMs;
+  const unit = match[2] || 's';
+  if (unit === 'd') return num * 86400 * 1000;
+  if (unit === 'h') return num * 3600 * 1000;
+  if (unit === 'm') return num * 60 * 1000;
+  return num * 1000;
+}
+
 export function signOnboardingToken({ accountId }, config = env) {
   const jti = crypto.randomUUID();
   const token = jwt.sign(
     { sub: accountId, role: 'practitioner', scope: 'onboarding', jti },
     resolveJwtSecret(config),
-    { algorithm: 'HS256', expiresIn: config.ONBOARDING_TOKEN_EXPIRES_IN || '2h' },
+    { algorithm: 'HS256', expiresIn: config.ONBOARDING_TOKEN_EXPIRES_IN || '48h' },
   );
   return { token, jti };
 }
@@ -90,24 +104,28 @@ function cookieBase(config = env) {
   const rawSameSite = String(config.COOKIE_SAMESITE || 'strict').toLowerCase();
   const sameSite = ['strict', 'lax', 'none'].includes(rawSameSite) ? rawSameSite : 'strict';
   const isSecure = sameSite === 'none' || Boolean(config.COOKIE_SECURE) || config.NODE_ENV === 'production';
+  const domain = String(config.COOKIE_DOMAIN || '').trim();
   return {
     httpOnly: true,
     secure: isSecure,
     sameSite,
     path: '/',
+    ...(domain ? { domain } : {}),
   };
 }
 
 export function setOnboardingCookies(res, onboardingToken, config = env) {
   const csrf = generateOpaqueToken(24);
   const base = cookieBase(config);
-  res.cookie(COOKIES.ONBOARDING, onboardingToken, { ...base, maxAge: 2 * 60 * 60 * 1000 });
+  const maxAge = parseExpiryMs(config.PRO_DRAFT_TTL_SEC || config.ONBOARDING_TOKEN_EXPIRES_IN, 48 * 60 * 60 * 1000);
+  res.cookie(COOKIES.ONBOARDING, onboardingToken, { ...base, maxAge });
   res.cookie(COOKIES.CSRF, csrf, {
     httpOnly: false,
     secure: base.secure,
     sameSite: base.sameSite,
     path: '/',
-    maxAge: 2 * 60 * 60 * 1000,
+    ...(base.domain ? { domain: base.domain } : {}),
+    maxAge,
   });
   return csrf;
 }
@@ -123,6 +141,7 @@ export function setSessionCookies(res, { accessToken, refreshToken }, config = e
     secure: base.secure,
     sameSite: base.sameSite,
     path: '/',
+    ...(base.domain ? { domain: base.domain } : {}),
     maxAge: 7 * 24 * 60 * 60 * 1000,
   });
   return csrf;
@@ -138,6 +157,7 @@ export function ensureCsrfCookie(req, res, config = env) {
       secure: base.secure,
       sameSite: base.sameSite,
       path: '/',
+      ...(base.domain ? { domain: base.domain } : {}),
       maxAge: 7 * 24 * 60 * 60 * 1000,
     });
   }
@@ -149,7 +169,13 @@ export function clearAuthCookies(res, config = env) {
   res.clearCookie(COOKIES.ONBOARDING, base);
   res.clearCookie(COOKIES.ACCESS, base);
   res.clearCookie(COOKIES.REFRESH, base);
-  res.clearCookie(COOKIES.CSRF, { httpOnly: false, secure: base.secure, sameSite: base.sameSite, path: '/' });
+  res.clearCookie(COOKIES.CSRF, {
+    httpOnly: false,
+    secure: base.secure,
+    sameSite: base.sameSite,
+    path: '/',
+    ...(base.domain ? { domain: base.domain } : {}),
+  });
 }
 
 export function denyKey(jti) {

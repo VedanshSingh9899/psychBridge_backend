@@ -66,11 +66,17 @@ services:
       - key: PII_ENCRYPTION_KEY
         generateValue: true
 
-      # Frontend URLs & Cross-Origin Cookie Policy
-      # Set COOKIE_SAMESITE=none if frontend & backend live on different domains (e.g. vercel.app + onrender.com)
+      # Frontend & Public API URLs + Cross-Origin Cookie Policy
+      # Set API_PUBLIC_URL when using a custom API domain (e.g. https://api.psycbridge.com); otherwise falls back to RENDER_EXTERNAL_URL.
+      # Set APP_PUBLIC_URL to your live frontend URL (e.g. https://psycbridge.com) so email verification magic links redirect back to the app.
+      # Set COOKIE_SAMESITE=none if frontend & backend live on different root domains (e.g. vercel.app + onrender.com).
+      - key: API_PUBLIC_URL
+        sync: false
       - key: APP_PUBLIC_URL
         sync: false
       - key: CORS_ALLOWED_ORIGINS
+        sync: false
+      - key: COOKIE_DOMAIN
         sync: false
       - key: COOKIE_SAMESITE
         value: none

@@ -199,5 +199,6 @@ export function requestMeta(req) {
   return {
     ipHash: sha256Hex(req.ip || req.socket?.remoteAddress || 'unknown'),
     userAgent: String(req.headers['user-agent'] || '').slice(0, 255) || null,
+    origin: req.headers?.origin || req.headers?.referer || null,
   };
 }

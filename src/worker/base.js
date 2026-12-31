@@ -21,18 +21,19 @@ export class BaseWorker {
     throw new Error(`processJob not implemented for ${this.name}`);
   }
 
-  async start(connection) {
+  async start(connection, workerOpts = {}) {
     const { Worker } = await import('bullmq');
     this.worker = new Worker(
       this.queueName,
       async (job) => {
-        logger.info(`[${this.name}] processing job ${job.id}`);
+        logger.info(`[${this.name}] processing job ${job.id} (${job.name || 'default'})`);
         const result = await this.processJob(job);
         return result;
       },
       {
         connection,
         concurrency: this.concurrency,
+        ...workerOpts,
       }
     );
 

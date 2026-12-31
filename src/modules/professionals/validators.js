@@ -5,7 +5,6 @@
 
 import {
   CATEGORIES,
-  CLIENT_SERVICE_MODE_SET,
   CONSULTATION_MODES,
   DEFAULT_AT_HOME_SURCHARGE_INR,
   DEGREE_MODES,
@@ -13,9 +12,10 @@ import {
   GENDERS,
   GOLD_MIN_EXPERIENCE_YEARS,
   LANGUAGES,
-  normalizeClientServiceModes,
+  normalizeProfessionalServiceModes,
   PRACTICE_SETTINGS,
   PRACTITIONER_TIER_SET,
+  PROFESSIONAL_SERVICE_MODE_SET,
   QUALIFICATIONS,
   resolveStatutoryGroup,
   STATES_AND_UTS,
@@ -443,14 +443,14 @@ export function validateSubmitPayload(body = {}) {
     }
   }
 
-  // Service modes (strictly 'online', 'offline', 'at_home' — never 'hybrid') + backward-compat modality
+  // Service modes for professionals (supports 'online', 'offline', 'hybrid', 'at_home') + backward-compat modality
   let serviceModes = [];
   if (Array.isArray(p.serviceModes) && p.serviceModes.length > 0) {
     const cleanedModes = [...new Set(p.serviceModes.map((m) => asTrimmedString(m, 24).toLowerCase()).filter(Boolean))];
-    const invalidModes = cleanedModes.filter((m) => !CLIENT_SERVICE_MODE_SET.has(m));
+    const invalidModes = cleanedModes.filter((m) => !PROFESSIONAL_SERVICE_MODE_SET.has(m));
     if (invalidModes.length > 0) {
       fields['practice.serviceModes'] =
-        'Supported service modes are online, offline, and at_home (hybrid is not allowed).';
+        'Supported service modes are online, offline, hybrid, and at_home.';
     } else {
       if (cleanedModes.includes('at_home') && practitionerTier !== 'psychologist_gold') {
         fields['practice.serviceModes'] =
@@ -464,17 +464,19 @@ export function validateSubmitPayload(body = {}) {
   let modality = rawModality;
   if (!modality && serviceModes.length > 0) {
     modality =
-      serviceModes.includes('online')
-        ? 'online'
-        : serviceModes.includes('offline')
-          ? 'offline'
-          : 'at_home';
+      serviceModes.includes('hybrid')
+        ? 'hybrid'
+        : serviceModes.includes('online')
+          ? 'online'
+          : serviceModes.includes('offline')
+            ? 'offline'
+            : 'at_home';
   }
   if (!CONSULTATION_MODES.has(modality)) {
     fields['practice.modality'] = 'Select a valid consultation mode.';
   }
   if (serviceModes.length === 0 && CONSULTATION_MODES.has(modality)) {
-    serviceModes = normalizeClientServiceModes({
+    serviceModes = normalizeProfessionalServiceModes({
       consultationMode: modality,
       tier: practitionerTier,
     });
@@ -510,7 +512,8 @@ export function validateSubmitPayload(body = {}) {
     modality === 'in_person' ||
     modality === 'hybrid' ||
     modality === 'offline' ||
-    serviceModes.includes('offline');
+    serviceModes.includes('offline') ||
+    serviceModes.includes('hybrid');
   const clinicName = asNullableString(a.clinicName, 160);
   if (hasInPerson && (!clinicName || clinicName.length < 3)) {
     fields['addresses.clinicName'] = 'Clinic or hospital name is required for in-person consultations.';

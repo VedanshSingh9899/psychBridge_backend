@@ -19,7 +19,7 @@ import {
 import {
   DEFAULT_AT_HOME_SURCHARGE_INR,
   getTierMeta,
-  normalizeClientServiceModes,
+  normalizeProfessionalServiceModes,
   PRACTITIONER_TIER_SET,
   requiredDocumentsFor,
 } from '../professionals/constants.js';
@@ -423,7 +423,7 @@ export function createAdminService({ pool, kv, storage, otpDelivery, config = en
         practitionerTier: r.practitioner_tier || 'psychologist',
         tierLabel: getTierMeta(r.practitioner_tier || 'psychologist').label,
         isPremiumEligible: (r.practitioner_tier || 'psychologist') === 'psychologist_gold',
-        serviceModes: normalizeClientServiceModes({
+        serviceModes: normalizeProfessionalServiceModes({
           serviceModes: r.service_modes,
           tier: r.practitioner_tier || 'psychologist',
         }),
@@ -592,7 +592,7 @@ export function createAdminService({ pool, kv, storage, otpDelivery, config = en
         practitionerTier: r.practitioner_tier || 'psychologist',
         tierLabel: getTierMeta(r.practitioner_tier || 'psychologist').label,
         isPremiumEligible: (r.practitioner_tier || 'psychologist') === 'psychologist_gold',
-        serviceModes: normalizeClientServiceModes({
+        serviceModes: normalizeProfessionalServiceModes({
           serviceModes: r.service_modes,
           consultationMode: r.consultation_mode,
           tier: r.practitioner_tier || 'psychologist',
@@ -1227,7 +1227,7 @@ export function createAdminService({ pool, kv, storage, otpDelivery, config = en
       throw httpError(404, 'REGISTRATION_NOT_FOUND', 'Registration record not found.');
     }
     const curr = res.rows[0];
-    const currentModes = normalizeClientServiceModes({
+    const currentModes = normalizeProfessionalServiceModes({
       serviceModes: curr.service_modes,
       consultationMode: curr.consultation_mode,
       tier,
@@ -1241,7 +1241,7 @@ export function createAdminService({ pool, kv, storage, otpDelivery, config = en
     } else {
       nextModesSet.delete('at_home');
     }
-    const nextModes = normalizeClientServiceModes({
+    const nextModes = normalizeProfessionalServiceModes({
       serviceModes: [...nextModesSet],
       tier,
     });
