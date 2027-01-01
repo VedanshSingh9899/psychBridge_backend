@@ -10,6 +10,7 @@ import redisClient from '../../db/redis.js';
 import { createOtpDeliveryService } from '../../services/notifications/otpDelivery.service.js';
 import { createStorageProvider } from '../../services/storage/index.js';
 import logger from '../../utils/logger.js';
+import { sanitizeUrlForLog } from '../../utils/logSanitizer.js';
 import { enqueueKycDocumentJob } from '../../worker/workers/kycDocument.worker.js';
 import { sendConditionalJson } from '../seekers/etag.js';
 import {
@@ -25,6 +26,7 @@ import {
   clearAuthCookies,
   COOKIES,
   ensureCsrfCookie,
+  isJtiRevoked,
   parseCookies,
   setOnboardingCookies,
   setSessionCookies,
@@ -36,7 +38,7 @@ function asyncHandler(fn) {
   return (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
 }
 
-function tryExtractOnboardingAccountId(req, config) {
+async function tryExtractOnboardingAccountId(req, kv, config) {
   const authHeader = req.headers.authorization || '';
   const [scheme, bearer] = authHeader.split(' ');
   const cookies = parseCookies(req.headers.cookie);
@@ -44,6 +46,8 @@ function tryExtractOnboardingAccountId(req, config) {
   if (!raw) return null;
   try {
     const decoded = verifyScopedJwt(raw, ['onboarding', 'session'], config);
+    if (decoded.role !== 'practitioner') return null;
+    if (await isJtiRevoked(kv, decoded.jti)) return null;
     return decoded.sub;
   } catch {
     return null;
@@ -71,8 +75,18 @@ export function createProfessionalsRouter(deps = {}) {
   router.use(securityHeadersMiddleware);
 
   const csrfGuard = createCsrfGuard(config);
-  const requireOnboardingOrSession = createRequireAuth({ kv, config, allowedScopes: ['onboarding', 'session'] });
-  const requireSession = createRequireAuth({ kv, config, allowedScopes: ['session'] });
+  const requireOnboardingOrSession = createRequireAuth({
+    kv,
+    config,
+    allowedScopes: ['onboarding', 'session'],
+    allowedRoles: ['practitioner'],
+  });
+  const requireSession = createRequireAuth({
+    kv,
+    config,
+    allowedScopes: ['session'],
+    allowedRoles: ['practitioner'],
+  });
   const uploadSingleDoc = createKycUploadMiddleware(storage);
 
   const otpLimiter = createScopedRateLimiter({ kv, bucket: 'pro-otp', max: 15, windowSec: 600, failClosed: true });
@@ -84,7 +98,7 @@ export function createProfessionalsRouter(deps = {}) {
     '/register/personal',
     writeLimiter,
     asyncHandler(async (req, res) => {
-      const existingId = tryExtractOnboardingAccountId(req, config);
+      const existingId = await tryExtractOnboardingAccountId(req, kv, config);
       const result = await service.upsertPersonalDraft(existingId, req.body, requestMeta(req));
       const csrfToken = setOnboardingCookies(res, result.onboardingToken, config);
       return res.status(result.resumed ? 200 : 201).json({
@@ -285,7 +299,7 @@ export function createProfessionalsRouter(deps = {}) {
   router.get(
     '/documents/:docId/download',
     requireOnboardingOrSession,
-    asyncHandler(async (req, res) => {
+    asyncHandler(async (req, res, next) => {
       const { stream, sizeBytes, mimeType, downloadFilename } = await service.downloadDocument(
         req.actor,
         req.params.docId,
@@ -295,6 +309,13 @@ export function createProfessionalsRouter(deps = {}) {
       res.setHeader('Content-Length', String(sizeBytes));
       res.setHeader('Content-Disposition', `attachment; filename="${downloadFilename.replace(/"/g, '')}"`);
       res.setHeader('X-Content-Type-Options', 'nosniff');
+      stream.on('error', (err) => {
+        if (!res.headersSent) next(err);
+        else res.destroy(err);
+      });
+      res.on('close', () => {
+        if (!res.writableEnded && typeof stream.destroy === 'function') stream.destroy();
+      });
       stream.pipe(res);
     }),
   );
@@ -534,7 +555,7 @@ export function createProfessionalsRouter(deps = {}) {
     const status = err?.statusCode || err?.status || 500;
     const isServerErr = status >= 500;
     if (isServerErr) {
-      logger.error(`[professionals] ${req.method} ${req.originalUrl} -> ${status} (${err?.code || 'INTERNAL_ERROR'}): ${err?.message}\n${err?.stack || ''}`);
+      logger.error(`[professionals] ${req.method} ${sanitizeUrlForLog(req.originalUrl)} -> ${status} (${err?.code || 'INTERNAL_ERROR'}): ${err?.message}\n${err?.stack || ''}`);
     }
     return res.status(status).json({
       success: false,

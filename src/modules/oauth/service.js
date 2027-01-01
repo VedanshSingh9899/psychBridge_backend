@@ -460,6 +460,13 @@ export function createOAuthService({
       if (!committed) {
         await client.query('ROLLBACK').catch(() => {});
       }
+      if (err?.code === '23505') {
+        throw httpError(
+          409,
+          'OAUTH_ACCOUNT_CONFLICT',
+          'Sign-in collided with a concurrent signup. Please retry signing in.',
+        );
+      }
       throw err;
     } finally {
       client.release();

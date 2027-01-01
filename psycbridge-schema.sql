@@ -1258,4 +1258,25 @@ CREATE INDEX IF NOT EXISTS idx_availability_practitioner_date
   ON practitioner_availability_slots(practitioner_id, specific_date)
   WHERE is_active = TRUE AND specific_date IS NOT NULL;
 
+-- Targeted indexes for Seeker history, Talk Now device lookups, KYC listings, live responder counts & retention purge
+CREATE INDEX IF NOT EXISTS idx_support_cases_seeker_account
+  ON support_cases(seeker_account_id, created_at DESC)
+  WHERE seeker_account_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_support_cases_seeker_device
+  ON support_cases(seeker_device_id, created_at DESC)
+  WHERE seeker_device_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_practitioner_docs_owner_active
+  ON practitioner_documents(practitioner_id, uploaded_at DESC)
+  WHERE deleted_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_listener_profiles_available
+  ON listener_profiles(updated_at DESC)
+  WHERE is_approved = TRUE AND availability_mode = 'available';
+CREATE INDEX IF NOT EXISTS idx_practitioner_profiles_available_live
+  ON practitioner_profiles(updated_at DESC)
+  WHERE verification_stage = 'verified' AND availability_mode = 'available';
+CREATE INDEX IF NOT EXISTS idx_auth_sessions_expires_cleanup
+  ON auth_sessions(expires_at);
+CREATE INDEX IF NOT EXISTS idx_otp_verifications_expires_cleanup
+  ON otp_verifications(expires_at);
+
 COMMIT;

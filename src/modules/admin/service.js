@@ -15,6 +15,7 @@ import {
   buildPractitionerFolderName,
   sanitizeOriginalFilename,
 } from '../../utils/fileSecurity.js';
+import { incrWithWindow } from '../../utils/redisRateLimit.js';
 import {
   DEFAULT_AT_HOME_SURCHARGE_INR,
   getTierMeta,
@@ -22,7 +23,7 @@ import {
   PRACTITIONER_TIER_SET,
   requiredDocumentsFor,
 } from '../professionals/constants.js';
-import { createRefreshTokenPair, revokeJti } from '../professionals/tokens.js';
+import { createRefreshTokenPair, revokeJti, revokeSessionJtis } from '../professionals/tokens.js';
 import { httpError, normalizeEmail } from '../professionals/validators.js';
 
 export const ADMIN_ROLES = new Set(['coordinator', 'clinical_reviewer', 'super_admin']);
@@ -176,8 +177,7 @@ export function createAdminService({ pool, kv, storage, otpDelivery, config = en
 
     if (!acc || !acc.password_hash || !passwordOk) {
       if (kvReady) {
-        const fails = await kv.incr(failKey);
-        if (fails === 1) await kv.expire(failKey, ADMIN_LOGIN_LOCK_SEC);
+        const { count: fails } = await incrWithWindow(kv, failKey, ADMIN_LOGIN_LOCK_SEC);
         if (fails >= ADMIN_LOGIN_MAX_FAILS) {
           await kv.set(lockKey, '1', { EX: ADMIN_LOGIN_LOCK_SEC });
           await kv.del(failKey);
@@ -241,6 +241,7 @@ export function createAdminService({ pool, kv, storage, otpDelivery, config = en
     }
     const tokenHash = sha256Hex(rawRefreshToken);
     const client = await pool.connect();
+    let committed = false;
 
     try {
       await client.query('BEGIN');
@@ -262,10 +263,11 @@ export function createAdminService({ pool, kv, storage, otpDelivery, config = en
       }
 
       if (sess.revoked_at) {
-        await client.query(
+        const revRes = await client.query(
           `UPDATE auth_sessions
            SET revoked_at = COALESCE(revoked_at, now()), revoke_reason = 'reuse_detected'
-           WHERE token_family_id = $1`,
+           WHERE token_family_id = $1
+           RETURNING access_jti`,
           [sess.token_family_id],
         );
         await writeAudit(client, {
@@ -277,6 +279,8 @@ export function createAdminService({ pool, kv, storage, otpDelivery, config = en
           meta,
         });
         await client.query('COMMIT');
+        committed = true;
+        await revokeSessionJtis(kv, revRes.rows, config);
         throw httpError(401, 'SESSION_REVOKED', 'Admin session revoked due to token reuse. Sign in again.');
       }
 
@@ -297,9 +301,12 @@ export function createAdminService({ pool, kv, storage, otpDelivery, config = en
         meta,
       });
       await client.query('COMMIT');
+      committed = true;
       return { tokens };
     } catch (err) {
-      await client.query('ROLLBACK').catch(() => {});
+      if (!committed) {
+        await client.query('ROLLBACK').catch(() => {});
+      }
       throw err;
     } finally {
       client.release();
@@ -309,15 +316,17 @@ export function createAdminService({ pool, kv, storage, otpDelivery, config = en
   async function logoutAdminSession(actor, rawRefreshToken, { allDevices = false } = {}) {
     await revokeJti(kv, actor.jti, actor.exp);
     if (allDevices) {
-      await pool.query(
-        `UPDATE auth_sessions SET revoked_at = now(), revoke_reason = 'logout_all' WHERE account_id = $1 AND revoked_at IS NULL`,
+      const revRes = await pool.query(
+        `UPDATE auth_sessions SET revoked_at = now(), revoke_reason = 'logout_all' WHERE account_id = $1 AND revoked_at IS NULL RETURNING access_jti`,
         [actor.accountId],
       );
+      await revokeSessionJtis(kv, revRes.rows, config);
     } else if (rawRefreshToken) {
-      await pool.query(
-        `UPDATE auth_sessions SET revoked_at = now(), revoke_reason = 'logout' WHERE refresh_token_sha256 = $1 AND account_id = $2`,
+      const revRes = await pool.query(
+        `UPDATE auth_sessions SET revoked_at = now(), revoke_reason = 'logout' WHERE refresh_token_sha256 = $1 AND account_id = $2 RETURNING access_jti`,
         [sha256Hex(rawRefreshToken), actor.accountId],
       );
+      await revokeSessionJtis(kv, revRes.rows, config);
     } else if (actor.jti) {
       await pool.query(
         `UPDATE auth_sessions SET revoked_at = now(), revoke_reason = 'logout' WHERE access_jti = $1 AND account_id = $2`,
@@ -755,16 +764,41 @@ export function createAdminService({ pool, kv, storage, otpDelivery, config = en
       throw httpError(400, 'REASON_REQUIRED', 'Provide a brief rejectionNote (at least 3 characters) when rejecting a document.');
     }
 
+    const existingDocRes = await pool.query(
+      `SELECT id, practitioner_id, doc_kind, storage_object_key, original_filename, mime_type, processing_status
+       FROM practitioner_documents
+       WHERE id = $1 AND deleted_at IS NULL`,
+      [docId],
+    );
+    if (existingDocRes.rowCount === 0) {
+      throw httpError(404, 'DOCUMENT_NOT_FOUND', 'Document not found.');
+    }
+    const existingDoc = existingDocRes.rows[0];
+    if (status === 'approved' && existingDoc.processing_status !== 'stored') {
+      throw httpError(
+        409,
+        'DOCUMENT_NOT_READY',
+        `Cannot approve document while processing status is "${existingDoc.processing_status}".`,
+      );
+    }
+
     const res = await pool.query(
       `UPDATE practitioner_documents
        SET review_status = $2,
            rejection_note = $3
        WHERE id = $1 AND deleted_at IS NULL
+         AND ($2 <> 'approved' OR processing_status = 'stored')
        RETURNING id, practitioner_id, doc_kind, original_filename, review_status, rejection_note`,
       [docId, status, status === 'rejected' ? rejectionNote : null],
     );
     if (res.rowCount === 0) {
-      throw httpError(404, 'DOCUMENT_NOT_FOUND', 'Document not found.');
+      throw httpError(
+        status === 'approved' ? 409 : 404,
+        status === 'approved' ? 'DOCUMENT_NOT_READY' : 'DOCUMENT_NOT_FOUND',
+        status === 'approved'
+          ? 'Document is no longer stored and cannot be approved.'
+          : 'Document not found.',
+      );
     }
     const doc = res.rows[0];
 
@@ -822,45 +856,60 @@ export function createAdminService({ pool, kv, storage, otpDelivery, config = en
       throw httpError(404, 'REGISTRATION_NOT_FOUND', 'Registration record not found.');
     }
 
-    const accRes = await pool.query(
-      `SELECT a.id, a.email, p.full_legal_name, p.application_code
-       FROM accounts a
-       JOIN practitioner_profiles p ON p.account_id = a.id
-       WHERE a.id = $1 AND a.primary_role = 'practitioner'`,
-      [accountId],
-    );
-    if (accRes.rowCount === 0) {
-      throw httpError(404, 'REGISTRATION_NOT_FOUND', 'Registration record not found.');
-    }
-    const applicant = accRes.rows[0];
-
-    const pendingRes = await pool.query(
-      `SELECT id, doc_kind, original_filename
-       FROM practitioner_documents
-       WHERE practitioner_id = $1 AND deleted_at IS NULL AND processing_status = 'stored' AND review_status <> 'approved'`,
-      [accountId],
-    );
-    const docs = pendingRes.rows;
-
-    if (docs.length > 0) {
-      await pool.query(
-        `UPDATE practitioner_documents
-         SET review_status = 'approved', rejection_note = NULL
-         WHERE practitioner_id = $1 AND deleted_at IS NULL AND processing_status = 'stored' AND review_status <> 'approved'`,
+    const client = await pool.connect();
+    let applicant;
+    let docs = [];
+    let approvedKinds = [];
+    try {
+      await client.query('BEGIN');
+      const accRes = await client.query(
+        `SELECT a.id, a.email, p.full_legal_name, p.application_code
+         FROM accounts a
+         JOIN practitioner_profiles p ON p.account_id = a.id
+         WHERE a.id = $1 AND a.primary_role = 'practitioner'
+         FOR UPDATE OF a, p`,
         [accountId],
       );
-    }
+      if (accRes.rowCount === 0) {
+        throw httpError(404, 'REGISTRATION_NOT_FOUND', 'Registration record not found.');
+      }
+      applicant = accRes.rows[0];
 
-    const approvedKinds = docs.map((d) => d.doc_kind);
-    await writeAudit(pool, {
-      actorId: actor.accountId,
-      actorRole: actor.role,
-      action: 'ADMIN_ALL_DOCUMENTS_APPROVED',
-      targetType: 'practitioner_profile',
-      targetId: accountId,
-      metadata: { count: docs.length, kinds: approvedKinds },
-      meta,
-    });
+      const pendingRes = await client.query(
+        `SELECT id, doc_kind, original_filename
+         FROM practitioner_documents
+         WHERE practitioner_id = $1 AND deleted_at IS NULL AND processing_status = 'stored' AND review_status <> 'approved'
+         FOR UPDATE`,
+        [accountId],
+      );
+      docs = pendingRes.rows;
+
+      if (docs.length > 0) {
+        await client.query(
+          `UPDATE practitioner_documents
+           SET review_status = 'approved', rejection_note = NULL
+           WHERE practitioner_id = $1 AND deleted_at IS NULL AND processing_status = 'stored' AND review_status <> 'approved'`,
+          [accountId],
+        );
+      }
+
+      approvedKinds = docs.map((d) => d.doc_kind);
+      await writeAudit(client, {
+        actorId: actor.accountId,
+        actorRole: actor.role,
+        action: 'ADMIN_ALL_DOCUMENTS_APPROVED',
+        targetType: 'practitioner_profile',
+        targetId: accountId,
+        metadata: { count: docs.length, kinds: approvedKinds },
+        meta,
+      });
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw err;
+    } finally {
+      client.release();
+    }
 
     let emailsSentCount = 0;
     if (applicant.email && typeof otpDelivery?.sendDocumentReviewEmail === 'function') {
@@ -950,6 +999,8 @@ export function createAdminService({ pool, kv, storage, otpDelivery, config = en
     const client = await pool.connect();
     let emailNotice = null;
     let responsePayload = null;
+    let revokedSessionRows = [];
+    let committed = false;
 
     try {
       await client.query('BEGIN');
@@ -1066,12 +1117,14 @@ export function createAdminService({ pool, kv, storage, otpDelivery, config = en
           `UPDATE accounts SET status = 'suspended' WHERE id = $1`,
           [accountId],
         );
-        await client.query(
+        const revRes = await client.query(
           `UPDATE auth_sessions
            SET revoked_at = now(), revoke_reason = 'registration_rejected'
-           WHERE account_id = $1 AND revoked_at IS NULL`,
+           WHERE account_id = $1 AND revoked_at IS NULL
+           RETURNING access_jti`,
           [accountId],
         );
+        revokedSessionRows = revRes.rows || [];
         await client.query(
           `INSERT INTO verification_reviews (practitioner_id, reviewer_account_id, decision, applicant_feedback, internal_notes)
            VALUES ($1, $2, 'rejected', $3, $4)`,
@@ -1164,12 +1217,14 @@ export function createAdminService({ pool, kv, storage, otpDelivery, config = en
           [accountId],
         );
         await client.query(`UPDATE accounts SET status = 'suspended' WHERE id = $1`, [accountId]);
-        await client.query(
+        const revRes = await client.query(
           `UPDATE auth_sessions
            SET revoked_at = now(), revoke_reason = 'account_suspended'
-           WHERE account_id = $1 AND revoked_at IS NULL`,
+           WHERE account_id = $1 AND revoked_at IS NULL
+           RETURNING access_jti`,
           [accountId],
         );
+        revokedSessionRows = revRes.rows || [];
         await client.query(
           `INSERT INTO verification_reviews (practitioner_id, reviewer_account_id, decision, applicant_feedback, internal_notes)
            VALUES ($1, $2, 'suspended', $3, $4)`,
@@ -1226,6 +1281,7 @@ export function createAdminService({ pool, kv, storage, otpDelivery, config = en
       }
 
       await client.query('COMMIT');
+      committed = true;
 
       if (acc.email && ['approved', 'rejected', 'changes_requested', 'in_review', 'call_scheduled', 'suspended'].includes(decision)) {
         emailNotice = {
@@ -1237,10 +1293,17 @@ export function createAdminService({ pool, kv, storage, otpDelivery, config = en
         };
       }
     } catch (err) {
-      await client.query('ROLLBACK').catch(() => {});
+      if (!committed) {
+        await client.query('ROLLBACK').catch(() => {});
+      }
       throw err;
     } finally {
       client.release();
+    }
+
+    // Best-effort immediate JTI blacklist AFTER DB commit so transient Redis outage never rolls back or masks committed decision
+    if (revokedSessionRows.length > 0) {
+      await revokeSessionJtis(kv, revokedSessionRows, config).catch(() => {});
     }
 
     let emailSent = false;
@@ -1270,80 +1333,94 @@ export function createAdminService({ pool, kv, storage, otpDelivery, config = en
       throw httpError(400, 'VALIDATION_ERROR', 'practitionerTier must be "psychologist" or "psychologist_gold".');
     }
 
-    const res = await pool.query(
-      `SELECT a.id, p.practitioner_tier, p.service_modes, p.consultation_mode,
-              p.at_home_surcharge_inr, p.is_student_intern, p.category
-       FROM accounts a
-       JOIN practitioner_profiles p ON p.account_id = a.id
-       WHERE a.id = $1 AND a.primary_role = 'practitioner'`,
-      [accountId],
-    );
-    if (res.rowCount === 0) {
-      throw httpError(404, 'REGISTRATION_NOT_FOUND', 'Registration record not found.');
-    }
-    const curr = res.rows[0];
-    const isPeerOrIntern =
-      Boolean(curr.is_student_intern) ||
-      String(curr.category || '').toLowerCase().includes('peer listener');
-    if (tier === 'psychologist_gold' && isPeerOrIntern) {
-      throw httpError(
-        400,
-        'VALIDATION_ERROR',
-        'Supervised peer listeners and student interns cannot be assigned Psychologist Gold / Premium tier.',
+    const client = await pool.connect();
+    let nextModes;
+    let nextSurcharge;
+    try {
+      await client.query('BEGIN');
+      const res = await client.query(
+        `SELECT a.id, p.practitioner_tier, p.service_modes, p.consultation_mode,
+                p.at_home_surcharge_inr, p.is_student_intern, p.category
+         FROM accounts a
+         JOIN practitioner_profiles p ON p.account_id = a.id
+         WHERE a.id = $1 AND a.primary_role = 'practitioner'
+         FOR UPDATE OF a, p`,
+        [accountId],
       );
-    }
-    const currentModes = normalizeProfessionalServiceModes({
-      serviceModes: curr.service_modes,
-      consultationMode: curr.consultation_mode,
-      tier,
-    });
-
-    const nextModesSet = new Set(currentModes);
-    if (tier === 'psychologist_gold') {
-      if (body.enableAtHome !== false) {
-        nextModesSet.add('at_home');
+      if (res.rowCount === 0) {
+        throw httpError(404, 'REGISTRATION_NOT_FOUND', 'Registration record not found.');
       }
-    } else {
-      nextModesSet.delete('at_home');
-    }
-    const nextModes = normalizeProfessionalServiceModes({
-      serviceModes: [...nextModesSet],
-      tier,
-    });
-
-    let nextSurcharge = curr.at_home_surcharge_inr ?? DEFAULT_AT_HOME_SURCHARGE_INR;
-    if (body.atHomeSurchargeInr !== undefined && body.atHomeSurchargeInr !== null && body.atHomeSurchargeInr !== '') {
-      const parsed = Number.parseInt(String(body.atHomeSurchargeInr), 10);
-      if (Number.isNaN(parsed) || parsed < 0 || parsed > 15000) {
-        throw httpError(400, 'VALIDATION_ERROR', 'atHomeSurchargeInr must be between 0 and 15000.');
+      const curr = res.rows[0];
+      const isPeerOrIntern =
+        Boolean(curr.is_student_intern) ||
+        String(curr.category || '').toLowerCase().includes('peer listener');
+      if (tier === 'psychologist_gold' && isPeerOrIntern) {
+        throw httpError(
+          400,
+          'VALIDATION_ERROR',
+          'Supervised peer listeners and student interns cannot be assigned Psychologist Gold / Premium tier.',
+        );
       }
-      nextSurcharge = parsed;
+      const currentModes = normalizeProfessionalServiceModes({
+        serviceModes: curr.service_modes,
+        consultationMode: curr.consultation_mode,
+        tier,
+      });
+
+      const nextModesSet = new Set(currentModes);
+      if (tier === 'psychologist_gold') {
+        if (body.enableAtHome !== false) {
+          nextModesSet.add('at_home');
+        }
+      } else {
+        nextModesSet.delete('at_home');
+      }
+      nextModes = normalizeProfessionalServiceModes({
+        serviceModes: [...nextModesSet],
+        tier,
+      });
+
+      nextSurcharge = curr.at_home_surcharge_inr ?? DEFAULT_AT_HOME_SURCHARGE_INR;
+      if (body.atHomeSurchargeInr !== undefined && body.atHomeSurchargeInr !== null && body.atHomeSurchargeInr !== '') {
+        const parsed = Number.parseInt(String(body.atHomeSurchargeInr), 10);
+        if (Number.isNaN(parsed) || parsed < 0 || parsed > 15000) {
+          throw httpError(400, 'VALIDATION_ERROR', 'atHomeSurchargeInr must be between 0 and 15000.');
+        }
+        nextSurcharge = parsed;
+      }
+
+      await client.query(
+        `UPDATE practitioner_profiles
+         SET practitioner_tier = $2,
+             service_modes = $3,
+             at_home_surcharge_inr = $4
+         WHERE account_id = $1`,
+        [accountId, tier, nextModes, nextSurcharge],
+      );
+
+      await writeAudit(client, {
+        actorId: actor.accountId,
+        actorRole: actor.role,
+        action: 'ADMIN_PRACTITIONER_TIER_UPDATED',
+        targetType: 'practitioner_profile',
+        targetId: accountId,
+        reason: body?.note ? String(body.note).trim().slice(0, 250) : null,
+        metadata: {
+          previousTier: curr.practitioner_tier || 'psychologist',
+          practitionerTier: tier,
+          serviceModes: nextModes,
+          atHomeSurchargeInr: nextSurcharge,
+        },
+        meta,
+      });
+
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw err;
+    } finally {
+      client.release();
     }
-
-    await pool.query(
-      `UPDATE practitioner_profiles
-       SET practitioner_tier = $2,
-           service_modes = $3,
-           at_home_surcharge_inr = $4
-       WHERE account_id = $1`,
-      [accountId, tier, nextModes, nextSurcharge],
-    );
-
-    await writeAudit(pool, {
-      actorId: actor.accountId,
-      actorRole: actor.role,
-      action: 'ADMIN_PRACTITIONER_TIER_UPDATED',
-      targetType: 'practitioner_profile',
-      targetId: accountId,
-      reason: body?.note ? String(body.note).trim().slice(0, 250) : null,
-      metadata: {
-        previousTier: curr.practitioner_tier || 'psychologist',
-        practitionerTier: tier,
-        serviceModes: nextModes,
-        atHomeSurchargeInr: nextSurcharge,
-      },
-      meta,
-    });
 
     return {
       accountId,
@@ -1362,7 +1439,10 @@ export function createAdminService({ pool, kv, storage, otpDelivery, config = en
     if (!UUID_RE.test(String(accountId || ''))) {
       throw httpError(404, 'REGISTRATION_NOT_FOUND', 'Registration record not found.');
     }
-    const subject = String(body?.subject || '').trim().slice(0, 140);
+    const subject = String(body?.subject || '')
+      .replace(/[\r\n\x00-\x1f\x7f]+/g, ' ')
+      .trim()
+      .slice(0, 140);
     const message = String(body?.message || '').trim().slice(0, 2000);
     if (subject.length < 3 || message.length < 5) {
       throw httpError(400, 'VALIDATION_ERROR', 'Subject (min 3 chars) and message (min 5 chars) are required.');
@@ -1540,6 +1620,8 @@ export function createAdminService({ pool, kv, storage, otpDelivery, config = en
       'in_progress',
       'completed',
       'cancelled',
+      'cancelled_by_seeker',
+      'cancelled_by_practitioner',
       'expired',
       'no_show',
     ]);
@@ -1557,7 +1639,11 @@ export function createAdminService({ pool, kv, storage, otpDelivery, config = en
       return `$${params.length}`;
     };
 
-    if (status) where.push(`b.status = ${pushParam(status)}`);
+    if (status === 'cancelled') {
+      where.push(`b.status IN ('cancelled_by_seeker', 'cancelled_by_practitioner')`);
+    } else if (status) {
+      where.push(`b.status = ${pushParam(status)}`);
+    }
     if (serviceMode) where.push(`b.service_mode = ${pushParam(serviceMode)}`);
     if (search) {
       const p = pushParam(`%${search}%`);
@@ -1592,7 +1678,7 @@ export function createAdminService({ pool, kv, storage, otpDelivery, config = en
            COUNT(*) FILTER (WHERE status IN ('pending_payment', 'requested'))::int AS pending_payment,
            COUNT(*) FILTER (WHERE status = 'in_progress')::int AS in_progress,
            COUNT(*) FILTER (WHERE status = 'completed')::int AS completed,
-           COUNT(*) FILTER (WHERE status IN ('cancelled', 'expired', 'no_show'))::int AS cancelled,
+           COUNT(*) FILTER (WHERE status IN ('cancelled_by_seeker', 'cancelled_by_practitioner', 'expired', 'no_show'))::int AS cancelled,
            COALESCE(SUM(fee_inr) FILTER (WHERE payment_status = 'paid'), 0)::int AS paid_volume_inr
          FROM consultation_bookings`,
       ),

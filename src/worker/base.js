@@ -26,7 +26,9 @@ export class BaseWorker {
     this.worker = new Worker(
       this.queueName,
       async (job) => {
-        logger.info(`[${this.name}] processing job ${job.id} (${job.name || 'default'})`);
+        if (job.name !== 'lifecycle-sweep') {
+          logger.info(`[${this.name}] processing job ${job.id} (${job.name || 'default'})`);
+        }
         const result = await this.processJob(job);
         return result;
       },
@@ -38,7 +40,9 @@ export class BaseWorker {
     );
 
     this.worker.on('completed', (job) => {
-      logger.info(`[${this.name}] job ${job.id} completed`);
+      if (job?.name !== 'lifecycle-sweep') {
+        logger.info(`[${this.name}] job ${job.id} completed`);
+      }
       health.setWorkerStatus(this.name, WORKER_STATUS.READY);
     });
 

@@ -31,6 +31,7 @@ import {
   MAX_SIGNATURE_BYTES,
   sanitizeOriginalFilename,
 } from '../../utils/fileSecurity.js';
+import { incrWithWindow } from '../../utils/redisRateLimit.js';
 import {
   capabilitiesForStage,
   DEFAULT_AT_HOME_SURCHARGE_INR,
@@ -42,6 +43,7 @@ import {
 import {
   createRefreshTokenPair,
   revokeJti,
+  revokeSessionJtis,
   signOnboardingToken,
   signPractitionerAccessToken,
 } from './tokens.js';
@@ -517,10 +519,7 @@ export function createProfessionalsService({
         retryAfterSec: otpCooldownSec,
       });
     }
-    const sentCount = await kv.incr(hourKey);
-    if (sentCount === 1) {
-      await kv.expire(hourKey, 3600);
-    }
+    const { count: sentCount } = await incrWithWindow(kv, hourKey, 3600);
     if (sentCount > otpMaxSendsPerHour) {
       throw httpError(429, 'OTP_HOURLY_LIMIT', 'Maximum OTP requests reached for this contact. Try again in an hour.');
     }
@@ -682,7 +681,10 @@ export function createProfessionalsService({
     }
 
     if (!timingSafeEqualHex(cached.hmac, expectedHmac)) {
-      const nextAttempts = curAttempts + 1;
+      const nextAttempts =
+        typeof kv.hIncrBy === 'function'
+          ? Number(await kv.hIncrBy(key, 'attempts', 1))
+          : curAttempts + 1;
       const locked = nextAttempts >= otpMaxAttempts;
       if (pendingRec) {
         pendingRec.attempts = nextAttempts;
@@ -693,13 +695,18 @@ export function createProfessionalsService({
         await kv.del(key);
         throw httpError(429, 'OTP_MAX_ATTEMPTS', 'Too many incorrect attempts. Request a new 6-digit code.');
       }
-      await kv.hSet(key, { attempts: String(nextAttempts) });
+      if (typeof kv.hIncrBy !== 'function') {
+        await kv.hSet(key, { attempts: String(nextAttempts) });
+      }
       throw httpError(401, 'INVALID_OTP', 'Incorrect OTP code.', {
-        attemptsRemaining: otpMaxAttempts - nextAttempts,
+        attemptsRemaining: Math.max(0, otpMaxAttempts - nextAttempts),
       });
     }
 
-    await kv.del(key);
+    const consumed = await kv.del(key);
+    if (consumed === 0) {
+      throw httpError(404, 'OTP_NOT_FOUND', 'OTP has already been used or expired. Request a new 6-digit code.');
+    }
     const nowIso = new Date().toISOString();
     if (pendingRec) {
       pendingRec.status = 'verified';
@@ -735,10 +742,7 @@ export function createProfessionalsService({
           retryAfterSec: otpCooldownSec,
         });
       }
-      const sentCount = await kv.incr(hourKey);
-      if (sentCount === 1) {
-        await kv.expire(hourKey, 3600);
-      }
+      const { count: sentCount } = await incrWithWindow(kv, hourKey, 3600);
       if (sentCount > otpMaxSendsPerHour) {
         throw httpError(429, 'OTP_HOURLY_LIMIT', 'Maximum OTP requests reached for this contact. Try again in an hour.');
       }
@@ -892,7 +896,10 @@ export function createProfessionalsService({
         }
 
         if (!timingSafeEqualHex(cached.hmac, expectedHmac)) {
-          const nextAttempts = curAttempts + 1;
+          const nextAttempts =
+            typeof kv.hIncrBy === 'function'
+              ? Number(await kv.hIncrBy(key, 'attempts', 1))
+              : curAttempts + 1;
           const locked = nextAttempts >= otpMaxAttempts;
           const dbRow = await pool.query(
             `SELECT id FROM otp_verifications
@@ -914,14 +921,19 @@ export function createProfessionalsService({
             await kv.del(key);
             throw httpError(429, 'OTP_MAX_ATTEMPTS', 'Too many incorrect attempts. Request a new 6-digit code.');
           }
-          await kv.hSet(key, { attempts: String(nextAttempts) });
+          if (typeof kv.hIncrBy !== 'function') {
+            await kv.hSet(key, { attempts: String(nextAttempts) });
+          }
           throw httpError(401, 'INVALID_OTP', 'Incorrect OTP code.', {
-            attemptsRemaining: otpMaxAttempts - nextAttempts,
+            attemptsRemaining: Math.max(0, otpMaxAttempts - nextAttempts),
           });
         }
 
-        // Valid match via Redis -> consume Redis key & mark PostgreSQL audit row verified
-        await kv.del(key);
+        // Valid match via Redis -> atomically consume Redis key & mark PostgreSQL audit row verified
+        const consumed = await kv.del(key);
+        if (consumed === 0) {
+          throw httpError(404, 'OTP_NOT_FOUND', 'OTP has already been used or expired. Request a new 6-digit code.');
+        }
         const dbRow = await pool.query(
           `SELECT id FROM otp_verifications
            WHERE account_id = $1 AND purpose = $2 AND target_sha256 = $3 AND status = 'pending'
@@ -930,7 +942,7 @@ export function createProfessionalsService({
         );
         if (dbRow.rowCount > 0) {
           await pool.query(
-            `UPDATE otp_verifications SET status = 'verified', verified_at = now() WHERE id = $1`,
+            `UPDATE otp_verifications SET status = 'verified', verified_at = now() WHERE id = $1 AND status = 'pending'`,
             [dbRow.rows[0].id],
           );
         }
@@ -995,11 +1007,14 @@ export function createProfessionalsService({
       });
     }
 
-    await pool.query(
-      `UPDATE otp_verifications SET status = 'verified', verified_at = now() WHERE id = $1`,
+    const consumedDb = await pool.query(
+      `UPDATE otp_verifications SET status = 'verified', verified_at = now() WHERE id = $1 AND status = 'pending'`,
       [row.id],
     );
     if (kvReady) await kv.del(key);
+    if (consumedDb.rowCount === 0) {
+      throw httpError(404, 'OTP_NOT_FOUND', 'OTP has already been used or expired. Request a new 6-digit code.');
+    }
     return true;
   }
 
@@ -1465,6 +1480,16 @@ export function createProfessionalsService({
           });
         }
 
+        // Atomic single-use claim prevents two concurrent clicks on the same verification link from both succeeding
+        const claimKey = `${linkKey}:claim`;
+        const claimed = await kv.set(claimKey, '1', { NX: true, EX: otpTtlSec });
+        if (claimed === null) {
+          throw httpError(409, 'EMAIL_ALREADY_VERIFIED', 'This verification link has already been used.', {
+            maskedEmail: linkRec.maskedEmail || null,
+            returnOrigin: linkRec.returnOrigin || null,
+          });
+        }
+
         const draft = await loadTempDraft(linkRec.draftId);
         if (!draft) {
           throw httpError(
@@ -1520,6 +1545,7 @@ export function createProfessionalsService({
 
     // 2. Fallback for already-committed PostgreSQL accounts (e.g. changes_requested)
     const client = await pool.connect();
+    let committed = false;
     try {
       await client.query('BEGIN');
       const res = await client.query(
@@ -1543,6 +1569,7 @@ export function createProfessionalsService({
       if (row.status !== 'pending' || new Date(row.expires_at).getTime() <= Date.now()) {
         await client.query(`UPDATE otp_verifications SET status = 'expired' WHERE id = $1 AND status = 'pending'`, [row.id]);
         await client.query('COMMIT');
+        committed = true;
         throw httpError(410, 'VERIFICATION_LINK_EXPIRED', 'This verification link has expired. Request a new verification email.');
       }
 
@@ -1564,6 +1591,7 @@ export function createProfessionalsService({
         meta,
       });
       await client.query('COMMIT');
+      committed = true;
 
       if (kv && kv.isOpen !== false && row.email) {
         await kv.del(otpKey('register_email', String(row.email).toLowerCase())).catch(() => {});
@@ -1582,7 +1610,9 @@ export function createProfessionalsService({
         },
       };
     } catch (err) {
-      await client.query('ROLLBACK').catch(() => {});
+      if (!committed) {
+        await client.query('ROLLBACK').catch(() => {});
+      }
       throw err;
     } finally {
       client.release();
@@ -2103,139 +2133,153 @@ export function createProfessionalsService({
     const safeOrigName = sanitizeOriginalFilename(file.originalname);
 
     // 5A-1. Temporary registration draft path: validate magic bytes & store file without touching PostgreSQL
-    const tempDraft = await loadTempDraft(accountId);
+    let tempDraft = null;
+    try {
+      tempDraft = await loadTempDraft(accountId);
+    } catch (loadErr) {
+      await unlinkQuietly(file.path);
+      throw loadErr;
+    }
     if (tempDraft) {
-      let stat;
+      let uploadedObjectKey = null;
       try {
-        stat = await fsPromises.stat(file.path);
-      } catch {
-        throw httpError(400, 'FILE_REQUIRED', 'Uploaded file could not be read.');
-      }
-      const maxBytes = cleanKind === 'signature' ? MAX_SIGNATURE_BYTES : MAX_DOC_BYTES;
-      if (!stat.isFile() || stat.size <= 0) {
-        await unlinkQuietly(file.path);
-        throw httpError(400, 'INVALID_FILE_CONTENT', 'Uploaded file is empty.');
-      }
-      if (stat.size > maxBytes) {
-        await unlinkQuietly(file.path);
-        throw httpError(
-          400,
-          'FILE_TOO_LARGE',
-          cleanKind === 'signature' ? 'Signature exceeds 2 MB limit.' : 'Document exceeds 5 MB limit.',
-        );
-      }
+        let stat;
+        try {
+          stat = await fsPromises.stat(file.path);
+        } catch {
+          throw httpError(400, 'FILE_REQUIRED', 'Uploaded file could not be read.');
+        }
+        const maxBytes = cleanKind === 'signature' ? MAX_SIGNATURE_BYTES : MAX_DOC_BYTES;
+        if (!stat.isFile() || stat.size <= 0) {
+          throw httpError(400, 'INVALID_FILE_CONTENT', 'Uploaded file is empty.');
+        }
+        if (stat.size > maxBytes) {
+          throw httpError(
+            400,
+            'FILE_TOO_LARGE',
+            cleanKind === 'signature' ? 'Signature exceeds 2 MB limit.' : 'Document exceeds 5 MB limit.',
+          );
+        }
 
-      const detected = await inspectMagicBytes(file.path);
-      if (!detected) {
-        await unlinkQuietly(file.path);
-        throw httpError(
-          400,
-          'INVALID_FILE_CONTENT',
-          'File content does not match an allowed PDF, JPG, or PNG signature.',
-        );
-      }
-      if (cleanKind === 'signature' && detected.mime === 'application/pdf') {
-        await unlinkQuietly(file.path);
-        throw httpError(
-          400,
-          'INVALID_FILE_CONTENT',
-          'Digital signature must be a PNG or JPG image, not a PDF.',
-        );
-      }
+        const detected = await inspectMagicBytes(file.path);
+        if (!detected) {
+          throw httpError(
+            400,
+            'INVALID_FILE_CONTENT',
+            'File content does not match an allowed PDF, JPG, or PNG signature.',
+          );
+        }
+        if (cleanKind === 'signature' && detected.mime === 'application/pdf') {
+          throw httpError(
+            400,
+            'INVALID_FILE_CONTENT',
+            'Digital signature must be a PNG or JPG image, not a PDF.',
+          );
+        }
 
-      const checksum = await sha256File(file.path);
-      const fullLegalName = tempDraft.personal?.fullName || 'practitioner';
-      const folderName = buildPractitionerFolderName(fullLegalName, accountId);
-      const fileName = buildKycFileName({ fullLegalName, docKind: cleanKind, ext: detected.ext });
-      const docId = crypto.randomUUID();
-      const nowIso = new Date().toISOString();
+        const checksum = await sha256File(file.path);
+        const fullLegalName = tempDraft.personal?.fullName || 'practitioner';
+        const folderName = buildPractitionerFolderName(fullLegalName, accountId);
+        const fileName = buildKycFileName({ fullLegalName, docKind: cleanKind, ext: detected.ext });
+        const docId = crypto.randomUUID();
+        const nowIso = new Date().toISOString();
 
-      tempDraft.documents = Array.isArray(tempDraft.documents) ? tempDraft.documents : [];
-      const prevIdx = tempDraft.documents.findIndex((d) => d.doc_kind === cleanKind);
-      const replacedObjectKey =
-        prevIdx >= 0 && tempDraft.documents[prevIdx].processing_status === 'stored'
-          ? tempDraft.documents[prevIdx].storage_object_key
-          : null;
+        tempDraft.documents = Array.isArray(tempDraft.documents) ? tempDraft.documents : [];
+        const prevIdx = tempDraft.documents.findIndex((d) => d.doc_kind === cleanKind);
+        const replacedObjectKey =
+          prevIdx >= 0 && tempDraft.documents[prevIdx].processing_status === 'stored'
+            ? tempDraft.documents[prevIdx].storage_object_key
+            : null;
 
-      let stored;
-      try {
-        stored = await storage.putFromLocalFile({
-          sourcePath: file.path,
-          folderName,
-          fileName,
-          manifestEntry: {
-            docId,
-            docKind: cleanKind,
-            mimeType: detected.mime,
-            sizeBytes: stat.size,
-            sha256: checksum,
-          },
-        });
-      } catch (err) {
-        await unlinkQuietly(file.path);
-        const errDetail =
-          err?.code && !String(err.message || '').includes(String(err.code))
-            ? `${err.code}: ${err.message || 'Cloud storage upload failed'}`
-            : String(err?.message || 'Cloud storage upload failed');
-        const failedDoc = {
+        let stored;
+        try {
+          stored = await storage.putFromLocalFile({
+            sourcePath: file.path,
+            folderName,
+            fileName,
+            manifestEntry: {
+              docId,
+              docKind: cleanKind,
+              mimeType: detected.mime,
+              sizeBytes: stat.size,
+              sha256: checksum,
+            },
+          });
+          uploadedObjectKey = stored?.objectKey || null;
+        } catch (err) {
+          await unlinkQuietly(file.path);
+          const errDetail =
+            err?.code && !String(err.message || '').includes(String(err.code))
+              ? `${err.code}: ${err.message || 'Cloud storage upload failed'}`
+              : String(err?.message || 'Cloud storage upload failed');
+          const failedDoc = {
+            id: docId,
+            doc_kind: cleanKind,
+            storage_provider: storage.provider,
+            storage_bucket: storage.bucket,
+            storage_object_key: `failed/${docId}`,
+            original_filename: safeOrigName,
+            mime_type: detected.mime,
+            size_bytes: stat.size,
+            sha256_checksum: checksum,
+            kms_key_id: null,
+            processing_status: 'failed',
+            processing_error: errDetail.slice(0, 250),
+            review_status: 'pending',
+            rejection_note: null,
+            uploaded_at: nowIso,
+            processed_at: nowIso,
+          };
+          if (prevIdx >= 0) tempDraft.documents.splice(prevIdx, 1);
+          tempDraft.documents.unshift(failedDoc);
+          await saveTempDraft(tempDraft).catch(() => {});
+          if (err?.statusCode) throw err;
+          throw httpError(
+            502,
+            'STORAGE_UPLOAD_FAILED',
+            `Could not save document to secure storage: ${errDetail.slice(0, 200)}`,
+          );
+        }
+
+        const storedDoc = {
           id: docId,
           doc_kind: cleanKind,
-          storage_provider: storage.provider,
-          storage_bucket: storage.bucket,
-          storage_object_key: `failed/${docId}`,
+          storage_provider: stored.provider,
+          storage_bucket: stored.bucket,
+          storage_object_key: stored.objectKey,
           original_filename: safeOrigName,
           mime_type: detected.mime,
           size_bytes: stat.size,
           sha256_checksum: checksum,
-          kms_key_id: null,
-          processing_status: 'failed',
-          processing_error: errDetail.slice(0, 250),
+          kms_key_id: stored.kmsKeyId || null,
+          processing_status: 'stored',
+          processing_error: null,
           review_status: 'pending',
           rejection_note: null,
           uploaded_at: nowIso,
           processed_at: nowIso,
         };
         if (prevIdx >= 0) tempDraft.documents.splice(prevIdx, 1);
-        tempDraft.documents.unshift(failedDoc);
+        tempDraft.documents.unshift(storedDoc);
         await saveTempDraft(tempDraft);
-        if (err?.statusCode) throw err;
-        throw httpError(
-          502,
-          'STORAGE_UPLOAD_FAILED',
-          `Could not save document to secure storage: ${errDetail.slice(0, 200)}`,
-        );
+        // Draft persisted cleanly — object is now referenced and old replaced object can be deleted
+        uploadedObjectKey = null;
+
+        if (replacedObjectKey && replacedObjectKey !== stored.objectKey) {
+          await storage.deleteObject(replacedObjectKey).catch(() => {});
+        }
+
+        return {
+          workerMode: 'inline',
+          document: formatDocRow(storedDoc),
+        };
+      } catch (err) {
+        await unlinkQuietly(file.path);
+        if (uploadedObjectKey && typeof storage.deleteObject === 'function') {
+          await storage.deleteObject(uploadedObjectKey).catch(() => {});
+        }
+        throw err;
       }
-
-      if (replacedObjectKey && replacedObjectKey !== stored.objectKey) {
-        await storage.deleteObject(replacedObjectKey).catch(() => {});
-      }
-
-      const storedDoc = {
-        id: docId,
-        doc_kind: cleanKind,
-        storage_provider: stored.provider,
-        storage_bucket: stored.bucket,
-        storage_object_key: stored.objectKey,
-        original_filename: safeOrigName,
-        mime_type: detected.mime,
-        size_bytes: stat.size,
-        sha256_checksum: checksum,
-        kms_key_id: stored.kmsKeyId || null,
-        processing_status: 'stored',
-        processing_error: null,
-        review_status: 'pending',
-        rejection_note: null,
-        uploaded_at: nowIso,
-        processed_at: nowIso,
-      };
-      if (prevIdx >= 0) tempDraft.documents.splice(prevIdx, 1);
-      tempDraft.documents.unshift(storedDoc);
-      await saveTempDraft(tempDraft);
-
-      return {
-        workerMode: 'inline',
-        document: formatDocRow(storedDoc),
-      };
     }
 
     // 5A-2. Existing committed account path (e.g. changes_requested re-upload)
@@ -2324,6 +2368,22 @@ export function createProfessionalsService({
         { mode: effectiveWorkerMode, pool, storage, config },
       );
     } catch (err) {
+      // If async queue enqueue itself failed (e.g. Redis outage), clean up staged temp file
+      // and mark the queued DB row failed so it never leaks disk space or stays stuck forever.
+      if (effectiveWorkerMode === 'queue') {
+        await unlinkQuietly(file.path);
+        const failReason = String(err?.message || 'Queue enqueue failed').slice(0, 250);
+        await pool
+          .query(
+            `UPDATE practitioner_documents
+             SET processing_status = 'failed',
+                 processing_error = $2,
+                 processed_at = now()
+             WHERE id = $1 AND processing_status = 'queued'`,
+            [inserted.id, failReason],
+          )
+          .catch(() => {});
+      }
       if (err?.statusCode) throw err;
       const reason = String(err?.message || 'Cloud storage upload failed').slice(0, 200);
       throw httpError(502, 'STORAGE_UPLOAD_FAILED', `Could not save document to secure storage: ${reason}`);
@@ -2358,6 +2418,19 @@ export function createProfessionalsService({
         await storage.deleteObject(removed.storage_object_key).catch(() => {});
       }
       return { deleted: true, id: removed.id, kind: removed.doc_kind };
+    }
+
+    const profStageRes = await pool.query(
+      'SELECT full_legal_name, verification_stage FROM practitioner_profiles WHERE account_id = $1',
+      [accountId],
+    );
+    const stage = profStageRes.rows[0]?.verification_stage;
+    if (['verified', 'rejected', 'suspended'].includes(stage)) {
+      throw httpError(
+        409,
+        'DOCUMENT_LOCKED',
+        `Compliance documents cannot be deleted once an account is "${stage}".`,
+      );
     }
 
     const res = await pool.query(
@@ -3532,6 +3605,7 @@ export function createProfessionalsService({
     const folderName = buildPractitionerFolderName(res.rows[0].full_legal_name, actor.accountId);
 
     const client = await pool.connect();
+    let revokedSessionRows = [];
     try {
       await client.query('BEGIN');
       await client.query(
@@ -3548,12 +3622,14 @@ export function createProfessionalsService({
         `UPDATE accounts SET status = 'deactivated' WHERE id = $1`,
         [actor.accountId],
       );
-      await client.query(
+      const revRes = await client.query(
         `UPDATE auth_sessions
          SET revoked_at = now(), revoke_reason = 'application_withdrawn'
-         WHERE account_id = $1 AND revoked_at IS NULL`,
+         WHERE account_id = $1 AND revoked_at IS NULL
+         RETURNING access_jti`,
         [actor.accountId],
       );
+      revokedSessionRows = revRes.rows || [];
       await writeAudit(client, {
         actorId: actor.accountId,
         actorRole: actor.role,
@@ -3572,6 +3648,7 @@ export function createProfessionalsService({
 
     await storage.deletePractitionerFolder(folderName).catch(() => {});
     await revokeJti(kv, actor.jti, actor.exp).catch(() => {});
+    await revokeSessionJtis(kv, revokedSessionRows, config);
     return { withdrawn: true, filesRemoved: true };
   }
 
@@ -3618,10 +3695,7 @@ export function createProfessionalsService({
     if (!kv || kv.isOpen === false) return;
     const fKey = passwordLoginFailKey(subject);
     const lKey = passwordLoginLockKey(subject);
-    const fails = await kv.incr(fKey);
-    if (fails === 1) {
-      await kv.expire(fKey, PASSWORD_LOGIN_LOCK_SEC);
-    }
+    const { count: fails } = await incrWithWindow(kv, fKey, PASSWORD_LOGIN_LOCK_SEC);
     if (fails >= PASSWORD_LOGIN_MAX_FAILS) {
       await kv.set(lKey, '1', { EX: PASSWORD_LOGIN_LOCK_SEC });
       await kv.del(fKey);
@@ -3884,8 +3958,15 @@ export function createProfessionalsService({
           'OTP verification has expired or was already used. Request a fresh OTP and try again.',
         );
       }
-      // Single-use consumption prevents token replay
-      await kv.del(ticketKey);
+      // Atomic single-use consumption prevents concurrent token replay
+      const consumedTicket = await kv.del(ticketKey);
+      if (consumedTicket === 0) {
+        throw httpError(
+          401,
+          'INVALID_RESET_TOKEN',
+          'OTP verification has expired or was already used. Request a fresh OTP and try again.',
+        );
+      }
 
       const res = await pool.query(
         `SELECT a.id, a.primary_role, a.email, a.phone_e164, a.status,
@@ -3931,6 +4012,7 @@ export function createProfessionalsService({
 
     const client = await pool.connect();
     let tokens;
+    let revokedSessionRows = [];
     try {
       await client.query('BEGIN');
       await client.query(
@@ -3941,12 +4023,14 @@ export function createProfessionalsService({
          WHERE id = $1`,
         [acc.id, passwordHash],
       );
-      await client.query(
+      const revRes = await client.query(
         `UPDATE auth_sessions
          SET revoked_at = now(), revoke_reason = 'password_reset'
-         WHERE account_id = $1 AND revoked_at IS NULL`,
+         WHERE account_id = $1 AND revoked_at IS NULL
+         RETURNING access_jti`,
         [acc.id],
       );
+      revokedSessionRows = revRes.rows || [];
       tokens = await createAuthSession(client, {
         accountId: acc.id,
         role: acc.primary_role,
@@ -3971,6 +4055,7 @@ export function createProfessionalsService({
       client.release();
     }
 
+    await revokeSessionJtis(kv, revokedSessionRows, config);
     await clearPasswordFailures(acc.id);
 
     return {
@@ -4034,6 +4119,7 @@ export function createProfessionalsService({
     const passwordHash = await bcrypt.hash(newPassword, BCRYPT_SALT_ROUNDS);
 
     const client = await pool.connect();
+    let revokedSessionRows = [];
     try {
       await client.query('BEGIN');
       await client.query(
@@ -4044,12 +4130,14 @@ export function createProfessionalsService({
         [actor.accountId, passwordHash],
       );
       if (hadPassword && actor.jti) {
-        await client.query(
+        const revRes = await client.query(
           `UPDATE auth_sessions
            SET revoked_at = now(), revoke_reason = 'password_changed'
-           WHERE account_id = $1 AND access_jti <> $2 AND revoked_at IS NULL`,
+           WHERE account_id = $1 AND access_jti <> $2 AND revoked_at IS NULL
+           RETURNING access_jti`,
           [actor.accountId, actor.jti],
         );
+        revokedSessionRows = revRes.rows || [];
       }
       await writeAudit(client, {
         actorId: actor.accountId,
@@ -4068,6 +4156,7 @@ export function createProfessionalsService({
       client.release();
     }
 
+    await revokeSessionJtis(kv, revokedSessionRows, config);
     await clearPasswordFailures(actor.accountId);
 
     return {
@@ -4136,6 +4225,7 @@ export function createProfessionalsService({
       target,
       accountId: acc.id,
       recipientName: acc.full_legal_name,
+      meta,
     });
 
     return {
@@ -4208,6 +4298,7 @@ export function createProfessionalsService({
     }
     const tokenHash = sha256Hex(rawRefreshToken);
     const client = await pool.connect();
+    let committed = false;
 
     try {
       await client.query('BEGIN');
@@ -4225,13 +4316,17 @@ export function createProfessionalsService({
         throw httpError(401, 'INVALID_REFRESH_TOKEN', 'Invalid refresh token.');
       }
       const sess = res.rows[0];
+      if (sess.primary_role !== 'practitioner') {
+        throw httpError(403, 'FORBIDDEN', 'Account is not authorized for practitioner session refresh.');
+      }
 
       // VibeSec: refresh token replay detected -> revoke entire token family!
       if (sess.revoked_at) {
-        await client.query(
+        const revRes = await client.query(
           `UPDATE auth_sessions
            SET revoked_at = COALESCE(revoked_at, now()), revoke_reason = 'reuse_detected'
-           WHERE token_family_id = $1`,
+           WHERE token_family_id = $1
+           RETURNING access_jti`,
           [sess.token_family_id],
         );
         await writeAudit(client, {
@@ -4243,6 +4338,8 @@ export function createProfessionalsService({
           meta,
         });
         await client.query('COMMIT');
+        committed = true;
+        await revokeSessionJtis(kv, revRes.rows, config);
         throw httpError(401, 'SESSION_REVOKED', 'Session invalidated due to token reuse. Sign in again.');
       }
 
@@ -4264,9 +4361,12 @@ export function createProfessionalsService({
         meta,
       });
       await client.query('COMMIT');
+      committed = true;
       return { tokens };
     } catch (err) {
-      await client.query('ROLLBACK').catch(() => {});
+      if (!committed) {
+        await client.query('ROLLBACK').catch(() => {});
+      }
       throw err;
     } finally {
       client.release();
@@ -4284,19 +4384,23 @@ export function createProfessionalsService({
     }
 
     if (allDevices) {
-      await pool.query(
+      const revRes = await pool.query(
         `UPDATE auth_sessions
          SET revoked_at = now(), revoke_reason = 'logout_all'
-         WHERE account_id = $1 AND revoked_at IS NULL`,
+         WHERE account_id = $1 AND revoked_at IS NULL
+         RETURNING access_jti`,
         [actor.accountId],
       );
+      await revokeSessionJtis(kv, revRes.rows, config);
     } else if (rawRefreshToken) {
-      await pool.query(
+      const revRes = await pool.query(
         `UPDATE auth_sessions
          SET revoked_at = now(), revoke_reason = 'logout'
-         WHERE refresh_token_sha256 = $1 AND account_id = $2`,
+         WHERE refresh_token_sha256 = $1 AND account_id = $2
+         RETURNING access_jti`,
         [sha256Hex(rawRefreshToken), actor.accountId],
       );
+      await revokeSessionJtis(kv, revRes.rows, config);
     } else if (actor.jti) {
       await pool.query(
         `UPDATE auth_sessions

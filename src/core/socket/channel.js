@@ -5,12 +5,15 @@ import { EventEmitter } from 'node:events';
 import { serializeMessage, parseMessage } from './protocol.js';
 import logger from '../../utils/logger.js';
 
+const MAX_LINE_BUFFER_BYTES = 1024 * 1024; // 1 MB hard cap against unbounded memory growth
+
 export class SocketChannel extends EventEmitter {
-  constructor(socket, name = 'channel') {
+  constructor(socket, name = 'channel', { maxBufferBytes = MAX_LINE_BUFFER_BYTES } = {}) {
     super();
     this.socket = socket;
     this.name = name;
     this.buffer = '';
+    this.maxBufferBytes = maxBufferBytes;
     this.closed = false;
 
     socket.setEncoding('utf8');
@@ -21,7 +24,16 @@ export class SocketChannel extends EventEmitter {
   }
 
   _onData(chunk) {
+    if (this.closed) return;
     this.buffer += chunk;
+    if (Buffer.byteLength(this.buffer, 'utf8') > this.maxBufferBytes) {
+      this.buffer = '';
+      const err = new Error(`Socket frame exceeded max buffer size (${this.maxBufferBytes} bytes)`);
+      logger.error(`[socket:${this.name}] ${err.message}; closing connection`);
+      this.emit('error', err);
+      this.close();
+      return;
+    }
     let idx;
     while ((idx = this.buffer.indexOf('\n')) !== -1) {
       const line = this.buffer.slice(0, idx).trim();

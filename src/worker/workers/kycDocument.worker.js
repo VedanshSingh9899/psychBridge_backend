@@ -61,8 +61,25 @@ export async function processKycDocumentJob(jobData, deps = {}) {
   const storage = deps.storage || createStorageProvider(deps.config || env);
   const isFinalAttempt = deps.isFinalAttempt ?? true;
   const { documentId, practitionerId, docKind, incomingPath, replacedObjectKey = null } = jobData;
+  let uploadedObjectKey = null;
 
   try {
+    // Idempotency & deletion check: avoid reprocessing an already-stored or withdrawn/deleted document
+    const existingRes = await pool.query(
+      `SELECT id, practitioner_id, doc_kind, storage_object_key, original_filename, mime_type, processing_status
+       FROM practitioner_documents
+       WHERE id = $1 AND deleted_at IS NULL`,
+      [documentId],
+    );
+    if (existingRes.rowCount === 0) {
+      await safeUnlink(incomingPath);
+      return { documentId, status: 'skipped_deleted', skipped: true };
+    }
+    if (existingRes.rows[0].processing_status === 'stored') {
+      await safeUnlink(incomingPath);
+      return { documentId, status: 'stored', skipped: true, document: existingRes.rows[0] };
+    }
+
     await pool.query(
       `UPDATE practitioner_documents
        SET processing_status = 'processing', processing_error = NULL
@@ -70,7 +87,15 @@ export async function processKycDocumentJob(jobData, deps = {}) {
       [documentId],
     );
 
-    const stat = await fsPromises.stat(incomingPath);
+    let stat;
+    try {
+      stat = await fsPromises.stat(incomingPath);
+    } catch (statErr) {
+      if (statErr?.code === 'ENOENT') {
+        statErr.retryable = false;
+      }
+      throw statErr;
+    }
     const maxBytes = docKind === 'signature' ? MAX_SIGNATURE_BYTES : MAX_DOC_BYTES;
     if (!stat.isFile() || stat.size <= 0) {
       await safeUnlink(incomingPath);
@@ -115,10 +140,13 @@ export async function processKycDocumentJob(jobData, deps = {}) {
     const folderName = buildPractitionerFolderName(fullLegalName, practitionerId);
     const fileName = buildKycFileName({ fullLegalName, docKind, ext: detected.ext });
 
+    // Preserve staged incomingPath until PostgreSQL UPDATE commits so transient DB failures
+    // can safely retry without losing the practitioner's uploaded file after orphan cleanup.
     const stored = await storage.putFromLocalFile({
       sourcePath: incomingPath,
       folderName,
       fileName,
+      preserveSource: true,
       manifestEntry: {
         docId: documentId,
         docKind,
@@ -127,6 +155,7 @@ export async function processKycDocumentJob(jobData, deps = {}) {
         sha256: checksum,
       },
     });
+    uploadedObjectKey = stored?.objectKey || null;
 
     const updated = await pool.query(
       `UPDATE practitioner_documents
@@ -155,6 +184,9 @@ export async function processKycDocumentJob(jobData, deps = {}) {
         stored.kmsKeyId,
       ],
     );
+    // DB commit succeeded — object is now referenced and staged temp file can be safely removed
+    uploadedObjectKey = null;
+    await safeUnlink(incomingPath);
 
     if (replacedObjectKey && replacedObjectKey !== stored.objectKey) {
       await storage.deleteObject(replacedObjectKey).catch((e) => {
@@ -181,36 +213,49 @@ export async function processKycDocumentJob(jobData, deps = {}) {
     const errDetail = err?.code && !String(err.message || '').includes(String(err.code))
       ? `${err.code}: ${err.message || 'Processing failed'}`
       : String(err?.message || 'Processing failed');
+    const terminalFailure = isFinalAttempt || err?.retryable === false;
     logger.error(
-      `[kyc-worker] failed processing doc=${documentId} kind=${docKind} provider=${storage.provider} finalAttempt=${isFinalAttempt}: ${errDetail}`,
+      `[kyc-worker] failed processing doc=${documentId} kind=${docKind} provider=${storage.provider} finalAttempt=${isFinalAttempt} terminal=${terminalFailure}: ${errDetail}`,
     );
-    if (isFinalAttempt) {
-      await safeUnlink(incomingPath);
+    // If file upload succeeded before DB update failed, delete the orphaned vault/R2 object
+    if (uploadedObjectKey && typeof storage.deleteObject === 'function') {
+      await storage.deleteObject(uploadedObjectKey).catch((cleanErr) => {
+        logger.warn(`[kyc-worker] orphan cleanup failed for ${uploadedObjectKey}: ${cleanErr.message}`);
+      });
     }
-    try {
-      await pool.query(
-        `UPDATE practitioner_documents
-         SET processing_status = 'failed',
-             processing_error = $2,
-             processed_at = now()
-         WHERE id = $1`,
-        [documentId, errDetail.slice(0, 250)],
-      );
-    } catch {
-      // ignore secondary DB failure
+    if (terminalFailure) {
+      await safeUnlink(incomingPath);
+      try {
+        await pool.query(
+          `UPDATE practitioner_documents
+           SET processing_status = 'failed',
+               processing_error = $2,
+               processed_at = now()
+           WHERE id = $1`,
+          [documentId, errDetail.slice(0, 250)],
+        );
+      } catch {
+        // ignore secondary DB failure
+      }
     }
     throw err;
   }
 }
 
 let cachedQueue = null;
+let inFlightQueuePromise = null;
 async function getBullQueue(config = env) {
-  if (!cachedQueue) {
+  if (cachedQueue) return cachedQueue;
+  if (inFlightQueuePromise) return inFlightQueuePromise;
+  inFlightQueuePromise = (async () => {
     const { Queue } = await import('bullmq');
     const connection = await getSharedBullmqProducerConnection(config);
     cachedQueue = registerBullmqClosable(new Queue(KYC_QUEUE_NAME, { connection }));
-  }
-  return cachedQueue;
+    return cachedQueue;
+  })().finally(() => {
+    inFlightQueuePromise = null;
+  });
+  return inFlightQueuePromise;
 }
 
 /**
@@ -223,8 +268,8 @@ export async function enqueueKycDocumentJob(jobData, { mode = env.KYC_WORKER_MOD
     const job = await queue.add('process-kyc-doc', jobData, {
       attempts: 3,
       backoff: { type: 'exponential', delay: 2000 },
-      removeOnComplete: 200,
-      removeOnFail: 500,
+      removeOnComplete: { count: 100, age: 86400 },
+      removeOnFail: { count: 200, age: 604800 },
     });
     return { mode: 'queue', jobId: String(job.id), status: 'queued' };
   }
@@ -240,7 +285,22 @@ class KycDocumentWorker extends BaseWorker {
   async processJob(job) {
     const maxAttempts = Number(job?.opts?.attempts || 1);
     const isFinalAttempt = Number(job?.attemptsMade || 0) + 1 >= maxAttempts;
-    return processKycDocumentJob(job.data, { isFinalAttempt });
+    try {
+      return await processKycDocumentJob(job.data, { isFinalAttempt });
+    } catch (err) {
+      if (err?.retryable === false) {
+        try {
+          const { UnrecoverableError } = await import('bullmq');
+          const unrec = new UnrecoverableError(err.message);
+          unrec.code = err.code;
+          unrec.cause = err;
+          throw unrec;
+        } catch (wrapErr) {
+          if (wrapErr?.name === 'UnrecoverableError') throw wrapErr;
+        }
+      }
+      throw err;
+    }
   }
 }
 

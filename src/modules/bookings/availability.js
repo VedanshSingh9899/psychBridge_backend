@@ -59,9 +59,18 @@ export function formatMinutesToTime(minutes) {
   return `${hh}:${mm}:00`;
 }
 
+export function isValidCalendarDateStr(rawDate) {
+  const clean = String(rawDate || '').trim();
+  if (!DATE_RE.test(clean)) return false;
+  const parsed = new Date(`${clean}T00:00:00.000Z`);
+  if (Number.isNaN(parsed.getTime())) return false;
+  // Guard against JS Date silent overflow (e.g. 2026-02-31 -> 2026-03-03)
+  return parsed.toISOString().slice(0, 10) === clean;
+}
+
 export function istDateMinutesToUtcDate(dateStr, minutes) {
-  if (!DATE_RE.test(String(dateStr || ''))) {
-    throw httpError(400, 'VALIDATION_ERROR', 'Date must be in YYYY-MM-DD format.');
+  if (!isValidCalendarDateStr(dateStr)) {
+    throw httpError(400, 'VALIDATION_ERROR', 'Date must be a valid calendar date in YYYY-MM-DD format.');
   }
   const [year, month, day] = dateStr.split('-').map((n) => Number.parseInt(n, 10));
   const hh = Math.floor(minutes / 60);
@@ -117,8 +126,8 @@ export function validateAvailabilitySlotInput(body = {}) {
   let specificDate = null;
   if (hasDate) {
     const cleanDate = String(body.specificDate).trim();
-    if (!DATE_RE.test(cleanDate) || Number.isNaN(new Date(`${cleanDate}T00:00:00.000Z`).getTime())) {
-      fields.specificDate = 'specificDate must be a valid YYYY-MM-DD date.';
+    if (!isValidCalendarDateStr(cleanDate)) {
+      fields.specificDate = 'specificDate must be a valid YYYY-MM-DD calendar date.';
     } else {
       specificDate = cleanDate;
     }
@@ -303,8 +312,8 @@ export function computeBookableSlotsForDate({
   bookedWindows = [],
   nowDate = new Date(),
 }) {
-  if (!DATE_RE.test(String(dateStr || ''))) {
-    throw httpError(400, 'VALIDATION_ERROR', 'date must be in YYYY-MM-DD format.');
+  if (!isValidCalendarDateStr(dateStr)) {
+    throw httpError(400, 'VALIDATION_ERROR', 'date must be a valid calendar date in YYYY-MM-DD format.');
   }
 
   const probeDate = istDateMinutesToUtcDate(dateStr, 12 * 60);

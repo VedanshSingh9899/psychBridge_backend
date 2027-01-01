@@ -129,11 +129,13 @@ export function createS3StorageProvider({ accountId, endpoint, accessKeyId, secr
       await fsPromises.mkdir(stagingDir, { recursive: true });
     },
 
-    async putFromLocalFile({ sourcePath, folderName, fileName, manifestEntry }) {
+    async putFromLocalFile({ sourcePath, folderName, fileName, manifestEntry, preserveSource = false }) {
       const objectKey = `vault/${folderName}/${fileName}`;
       const body = await fsPromises.readFile(sourcePath);
       await putObject(objectKey, body, manifestEntry?.mimeType || 'application/octet-stream');
-      await fsPromises.unlink(sourcePath).catch(() => {});
+      if (!preserveSource) {
+        await fsPromises.unlink(sourcePath).catch(() => {});
+      }
 
       if (manifestEntry) {
         const manifestKey = `vault/${folderName}/_manifest.json`;
@@ -194,10 +196,21 @@ export function createS3StorageProvider({ accountId, endpoint, accessKeyId, secr
       if (!folderName) return;
       const { client, sdk } = await getClientAndSdk();
       const prefix = `vault/${checkKey(folderName)}/`;
-      const list = await client.send(new sdk.ListObjectsV2Command({ Bucket: cleanBucket, Prefix: prefix }));
-      for (const obj of list.Contents || []) {
-        await client.send(new sdk.DeleteObjectCommand({ Bucket: cleanBucket, Key: obj.Key }));
-      }
+      let continuationToken = undefined;
+      do {
+        const list = await client.send(
+          new sdk.ListObjectsV2Command({
+            Bucket: cleanBucket,
+            Prefix: prefix,
+            ...(continuationToken ? { ContinuationToken: continuationToken } : {}),
+          }),
+        );
+        for (const obj of list.Contents || []) {
+          if (!obj?.Key) continue;
+          await client.send(new sdk.DeleteObjectCommand({ Bucket: cleanBucket, Key: obj.Key }));
+        }
+        continuationToken = list.IsTruncated ? list.NextContinuationToken : undefined;
+      } while (continuationToken);
     },
   };
 }

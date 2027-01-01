@@ -63,6 +63,8 @@ export function createPaymentsService({
     const ins = await db.query(
       `INSERT INTO seeker_devices (device_fingerprint_sha256, current_alias, preferred_lang, claimed_account_id)
        VALUES ($1, 'QuietGuest', $2, $3)
+       ON CONFLICT (device_fingerprint_sha256) DO UPDATE SET
+         claimed_account_id = COALESCE(seeker_devices.claimed_account_id, EXCLUDED.claimed_account_id)
        RETURNING id`,
       [fingerprint, ['hi', 'en'].includes(lang) ? lang : 'hi', seekerAccountId],
     );
@@ -121,11 +123,12 @@ export function createPaymentsService({
       }
 
       const client = await pool.connect();
+      let committed = false;
       try {
         await client.query('BEGIN');
         const bRes = await client.query(
           `SELECT id, seeker_account_id, service_mode, practitioner_tier, base_fee_inr, service_premium_inr,
-                  fee_inr, status, payment_status, payment_order_id
+                  fee_inr, status, payment_status, payment_order_id, expires_at
            FROM consultation_bookings
            WHERE id = $1 AND seeker_account_id = $2
            FOR UPDATE`,
@@ -135,11 +138,14 @@ export function createPaymentsService({
           throw httpError(404, 'BOOKING_NOT_FOUND', 'Booking not found.');
         }
         const booking = bRes.rows[0];
-        if (booking.payment_status === 'paid' || booking.status === 'confirmed') {
+        if (booking.payment_status === 'paid' || booking.status === 'confirmed' || booking.status === 'in_progress' || booking.status === 'completed') {
           throw httpError(409, 'ALREADY_PAID', 'This booking has already been paid and confirmed.');
         }
         if (booking.status.startsWith('cancelled')) {
           throw httpError(409, 'BOOKING_CANCELLED', 'Cancelled bookings cannot be paid.');
+        }
+        if (booking.status === 'expired' || booking.status === 'no_show' || (booking.expires_at && new Date(booking.expires_at).getTime() <= Date.now())) {
+          throw httpError(409, 'BOOKING_EXPIRED', 'This booking hold has expired and can no longer be paid. Please create a new booking.');
         }
 
         if (booking.payment_order_id) {
@@ -149,6 +155,7 @@ export function createPaymentsService({
           );
           if (existingOrder.rowCount > 0) {
             await client.query('COMMIT');
+            committed = true;
             return { paymentOrder: formatOrder(existingOrder.rows[0]) };
           }
         }
@@ -192,9 +199,12 @@ export function createPaymentsService({
         );
 
         await client.query('COMMIT');
+        committed = true;
         return { paymentOrder: formatOrder(insOrder.rows[0]) };
       } catch (err) {
-        await client.query('ROLLBACK').catch(() => {});
+        if (!committed) {
+          await client.query('ROLLBACK').catch(() => {});
+        }
         throw err;
       } finally {
         client.release();
@@ -217,6 +227,7 @@ export function createPaymentsService({
     }
 
     const client = await pool.connect();
+    let committed = false;
     try {
       await client.query('BEGIN');
       const deviceId = deviceUuid
@@ -268,12 +279,15 @@ export function createPaymentsService({
       });
 
       await client.query('COMMIT');
+      committed = true;
       return {
         paymentOrder: formatOrder(insOrder.rows[0]),
         plan,
       };
     } catch (err) {
-      await client.query('ROLLBACK').catch(() => {});
+      if (!committed) {
+        await client.query('ROLLBACK').catch(() => {});
+      }
       throw err;
     } finally {
       client.release();
@@ -301,6 +315,7 @@ export function createPaymentsService({
     const client = await pool.connect();
     let notificationPayload = null;
     let verifiedResult = null;
+    let committed = false;
 
     try {
       await client.query('BEGIN');
@@ -355,6 +370,7 @@ export function createPaymentsService({
           }
         }
         await client.query('COMMIT');
+        committed = true;
         return {
           verified: true,
           idempotent: true,
@@ -371,6 +387,14 @@ export function createPaymentsService({
               }
             : {}),
         };
+      }
+
+      if (!['created', 'authorized'].includes(order.status)) {
+        throw httpError(
+          409,
+          'PAYMENT_ORDER_NOT_PAYABLE',
+          `Payment order in status "${order.status}" cannot be verified.`,
+        );
       }
 
       const validSig = paymentGateway.verifyPaymentSignature({
@@ -390,6 +414,7 @@ export function createPaymentsService({
           meta,
         });
         await client.query('COMMIT');
+        committed = true;
         throw httpError(400, 'PAYMENT_SIGNATURE_INVALID', 'Payment verification signature is invalid.');
       }
 
@@ -400,10 +425,13 @@ export function createPaymentsService({
              payment_method = $3,
              signature_verified = TRUE,
              paid_at = now()
-         WHERE id = $1
+         WHERE id = $1 AND status IN ('created', 'authorized')
          RETURNING *`,
         [order.id, providerPaymentId, paymentMethod],
       );
+      if (updOrder.rowCount === 0) {
+        throw httpError(409, 'PAYMENT_ORDER_NOT_PAYABLE', 'Payment order state changed concurrently.');
+      }
       const capturedOrder = updOrder.rows[0];
 
       await writeAudit(client, {
@@ -434,6 +462,7 @@ export function createPaymentsService({
       }
 
       await client.query('COMMIT');
+      committed = true;
 
       verifiedResult = {
         verified: true,
@@ -452,7 +481,16 @@ export function createPaymentsService({
           : {}),
       };
     } catch (err) {
-      await client.query('ROLLBACK').catch(() => {});
+      if (!committed) {
+        await client.query('ROLLBACK').catch(() => {});
+      }
+      if (err?.code === '23505') {
+        throw httpError(
+          409,
+          'DUPLICATE_PAYMENT_ID',
+          'This payment reference has already been used for another order.',
+        );
+      }
       throw err;
     } finally {
       client.release();
@@ -563,9 +601,121 @@ export function createPaymentsService({
     const eventType = String(body.event || '').trim().toLowerCase();
     const providerOrderId = String(body.providerOrderId || body.payload?.payment?.entity?.order_id || '').trim();
     const providerPaymentId = String(body.providerPaymentId || body.payload?.payment?.entity?.id || '').trim();
+    const rawWebhookAmount = body.amountPaise ?? body.payload?.payment?.entity?.amount;
+    const webhookAmountPaise =
+      rawWebhookAmount !== undefined && rawWebhookAmount !== null && rawWebhookAmount !== ''
+        ? Number(rawWebhookAmount)
+        : null;
+    const rawWebhookCurrency = body.currency ?? body.payload?.payment?.entity?.currency;
+    const webhookCurrency =
+      typeof rawWebhookCurrency === 'string' && rawWebhookCurrency.trim()
+        ? rawWebhookCurrency.trim().toUpperCase()
+        : null;
 
     if (!providerOrderId) {
       throw httpError(400, 'VALIDATION_ERROR', 'Missing providerOrderId in webhook payload.');
+    }
+
+    if (eventType === 'payment.captured') {
+      const client = await pool.connect();
+      let notificationPayload = null;
+      let webhookResult = null;
+      let committed = false;
+      try {
+        await client.query('BEGIN');
+        // Lock the payment_orders row inside the transaction to prevent concurrent webhook/verify TOCTOU races
+        const lockedRes = await client.query(
+          `SELECT id, seeker_account_id, seeker_device_id, status FROM payment_orders WHERE provider_order_id = $1 FOR UPDATE`,
+          [providerOrderId],
+        );
+        if (lockedRes.rowCount === 0) {
+          await client.query('COMMIT');
+          committed = true;
+          return { received: true, matched: false };
+        }
+        const lockedOrder = lockedRes.rows[0];
+        if (lockedOrder.status === 'captured') {
+          await client.query('COMMIT');
+          committed = true;
+          return { received: true, matched: true, status: 'captured', idempotent: true };
+        }
+        if (!['created', 'authorized'].includes(lockedOrder.status)) {
+          await client.query('COMMIT');
+          committed = true;
+          return { received: true, matched: true, status: lockedOrder.status, ignored: true };
+        }
+
+        const upd = await client.query(
+          `UPDATE payment_orders
+           SET status = 'captured',
+               provider_payment_id = COALESCE($2, provider_payment_id),
+               signature_verified = TRUE,
+               paid_at = COALESCE(paid_at, now())
+           WHERE id = $1 AND status IN ('created', 'authorized')
+           RETURNING *`,
+          [lockedOrder.id, providerPaymentId || null],
+        );
+        if (upd.rowCount === 0) {
+          await client.query('COMMIT');
+          committed = true;
+          return { received: true, matched: true, status: lockedOrder.status, idempotent: true };
+        }
+        const cap = upd.rows[0];
+        // Guard against underpayment or currency tampering in live gateway webhooks (rolls back UPDATE atomically)
+        if (
+          webhookAmountPaise !== null &&
+          cap.amount_paise !== undefined &&
+          cap.amount_paise !== null &&
+          (!Number.isFinite(webhookAmountPaise) || webhookAmountPaise !== Number(cap.amount_paise))
+        ) {
+          throw httpError(
+            400,
+            'PAYMENT_AMOUNT_MISMATCH',
+            'Captured webhook amount does not match the server-priced payment order.',
+          );
+        }
+        if (
+          webhookCurrency !== null &&
+          cap.currency &&
+          webhookCurrency !== String(cap.currency).trim().toUpperCase()
+        ) {
+          throw httpError(
+            400,
+            'PAYMENT_CURRENCY_MISMATCH',
+            'Captured webhook currency does not match the payment order.',
+          );
+        }
+        if (cap.purpose === 'session_booking' && cap.booking_id) {
+          const confirmed = await bookings.confirmBookingInTx(client, {
+            bookingId: cap.booking_id,
+            paymentOrderId: cap.id,
+            providerPaymentId: cap.provider_payment_id,
+            meta,
+          });
+          notificationPayload = confirmed.notificationPayload;
+        }
+        await client.query('COMMIT');
+        committed = true;
+        webhookResult = { received: true, matched: true, status: 'captured' };
+      } catch (err) {
+        if (!committed) {
+          await client.query('ROLLBACK').catch(() => {});
+        }
+        if (err?.code === '23505') {
+          throw httpError(
+            409,
+            'DUPLICATE_PAYMENT_ID',
+            'This payment reference has already been used for another order.',
+          );
+        }
+        throw err;
+      } finally {
+        client.release();
+      }
+      if (notificationPayload) {
+        await bookings.dispatchBookingNotifications(notificationPayload);
+      }
+      return webhookResult;
     }
 
     const orderRes = await pool.query(
@@ -577,50 +727,9 @@ export function createPaymentsService({
     }
     const order = orderRes.rows[0];
 
-    if (eventType === 'payment.captured') {
-      if (order.status === 'captured') {
-        return { received: true, matched: true, status: 'captured', idempotent: true };
-      }
-      const client = await pool.connect();
-      let notificationPayload = null;
-      try {
-        await client.query('BEGIN');
-        const upd = await client.query(
-          `UPDATE payment_orders
-           SET status = 'captured',
-               provider_payment_id = COALESCE($2, provider_payment_id),
-               signature_verified = TRUE,
-               paid_at = COALESCE(paid_at, now())
-           WHERE id = $1
-           RETURNING *`,
-          [order.id, providerPaymentId || null],
-        );
-        const cap = upd.rows[0];
-        if (cap.purpose === 'session_booking' && cap.booking_id) {
-          const confirmed = await bookings.confirmBookingInTx(client, {
-            bookingId: cap.booking_id,
-            paymentOrderId: cap.id,
-            providerPaymentId: cap.provider_payment_id,
-            meta,
-          });
-          notificationPayload = confirmed.notificationPayload;
-        }
-        await client.query('COMMIT');
-      } catch (err) {
-        await client.query('ROLLBACK').catch(() => {});
-        throw err;
-      } finally {
-        client.release();
-      }
-      if (notificationPayload) {
-        await bookings.dispatchBookingNotifications(notificationPayload);
-      }
-      return { received: true, matched: true, status: 'captured' };
-    }
-
     if (eventType === 'payment.failed') {
       await pool.query(
-        `UPDATE payment_orders SET status = 'failed' WHERE id = $1 AND status = 'created'`,
+        `UPDATE payment_orders SET status = 'failed' WHERE id = $1 AND status IN ('created', 'authorized')`,
         [order.id],
       );
       return { received: true, matched: true, status: 'failed' };

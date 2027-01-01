@@ -34,25 +34,33 @@ export function buildDefaultJobOptions(config = env) {
       type: 'exponential',
       delay: Math.max(500, Number(config.BOOKING_JOB_BACKOFF_MS ?? 2000)),
     },
-    removeOnComplete: { count: 500 },
-    removeOnFail: { count: 1000 },
+    // Tightly bounded retention to keep 25MB `noeviction` Free-Tier Redis from hitting OOM
+    removeOnComplete: { count: 100, age: 86400 },
+    removeOnFail: { count: 200, age: 604800 },
   };
 }
 
 let cachedDefaultQueue = null;
+let inFlightQueuePromise = null;
 let cachedDefaultScheduler = null;
 
 export async function getBookingVideoQueue(config = env) {
   if (cachedDefaultQueue) return cachedDefaultQueue;
-  const { Queue } = await import('bullmq');
-  const connection = await getSharedBullmqProducerConnection(config);
-  cachedDefaultQueue = registerBullmqClosable(
-    new Queue(BOOKING_VIDEO_QUEUE_NAME, {
-      connection,
-      defaultJobOptions: buildDefaultJobOptions(config),
-    }),
-  );
-  return cachedDefaultQueue;
+  if (inFlightQueuePromise) return inFlightQueuePromise;
+  inFlightQueuePromise = (async () => {
+    const { Queue } = await import('bullmq');
+    const connection = await getSharedBullmqProducerConnection(config);
+    cachedDefaultQueue = registerBullmqClosable(
+      new Queue(BOOKING_VIDEO_QUEUE_NAME, {
+        connection,
+        defaultJobOptions: buildDefaultJobOptions(config),
+      }),
+    );
+    return cachedDefaultQueue;
+  })().finally(() => {
+    inFlightQueuePromise = null;
+  });
+  return inFlightQueuePromise;
 }
 
 export async function closeBookingVideoQueue() {
@@ -248,8 +256,8 @@ export function createBookingVideoJobScheduler({
             opts: {
               attempts: 3,
               backoff: { type: 'exponential', delay: 2000 },
-              removeOnComplete: { count: 100 },
-              removeOnFail: { count: 200 },
+              removeOnComplete: { count: 20, age: 3600 },
+              removeOnFail: { count: 50, age: 86400 },
             },
           },
         );

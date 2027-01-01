@@ -223,16 +223,17 @@ export class SocketClient extends EventEmitter {
     try {
       await connectPromise;
       // success - setup channel
-      this.channel = new SocketChannel(socket, 'client');
+      const activeChannel = new SocketChannel(socket, 'client');
+      this.channel = activeChannel;
       this._setStatus('CONNECTED');
       this.retryCount = 0;
       logger.info(`[socket:client] connected to worker ${this.host}:${this.port}`);
       health.setSocketConnected('worker', true);
 
-      this.channel.on('message', (msg) => this._handleMessage(msg));
-      this.channel.on('close', () => this._handleDisconnect('channel close'));
-      this.channel.on('error', (err) => logger.warn(`[socket:client] channel error: ${err.message}`));
-      this.channel.on('end', () => this._handleDisconnect('channel end'));
+      activeChannel.on('message', (msg) => this._handleMessage(msg));
+      activeChannel.on('close', () => this._handleDisconnect('channel close', activeChannel));
+      activeChannel.on('error', (err) => logger.warn(`[socket:client] channel error: ${err.message}`));
+      activeChannel.on('end', () => this._handleDisconnect('channel end', activeChannel));
 
       socket.on('error', (err) => {
         logger.warn(`[socket:client] socket error: ${err.message}`);
@@ -271,13 +272,20 @@ export class SocketClient extends EventEmitter {
     this.emit('message', msg);
   }
 
-  _handleDisconnect(reason) {
+  _handleDisconnect(reason, sourceChannel = null) {
+    // Deduplicate overlapping 'end' / 'close' / heartbeat-timeout notifications for the same channel
+    if (sourceChannel && this.channel !== sourceChannel) return;
+    if (!sourceChannel && !this.channel && this.status === 'DISCONNECTED') return;
+
     logger.warn(`[socket:client] disconnected: ${reason}`);
     this._stopHeartbeat();
-    const wasConnected = this.status === 'CONNECTED';
-    this._setStatus('DISCONNECTED');
+    const prevChannel = this.channel;
     this.channel = null;
     this.socket = null;
+    if (prevChannel && !prevChannel.closed) {
+      try { prevChannel.close(); } catch {}
+    }
+    this._setStatus('DISCONNECTED');
     this.emit('disconnect', reason);
     if (!this.shuttingDown) {
       this.scheduleReconnect(reason);
@@ -293,8 +301,8 @@ export class SocketClient extends EventEmitter {
       // check timeout
       if (Date.now() - this.lastPong > env.HEARTBEAT_TIMEOUT_MS) {
         logger.warn('[socket:client] heartbeat timeout, disconnecting');
-        try { this.channel?.close(); } catch {}
-        this._handleDisconnect('heartbeat timeout');
+        const timedOutChannel = this.channel;
+        this._handleDisconnect('heartbeat timeout', timedOutChannel);
       }
     }, env.HEARTBEAT_INTERVAL_MS);
     if (this.heartbeatTimer.unref) this.heartbeatTimer.unref();

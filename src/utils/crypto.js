@@ -77,10 +77,11 @@ export function hmacSha256Hex(value, secret) {
 
 export function timingSafeEqualHex(hexA, hexB) {
   if (typeof hexA !== 'string' || typeof hexB !== 'string') return false;
-  if (hexA.length !== hexB.length || hexA.length === 0) return false;
+  if (hexA.length !== hexB.length || hexA.length === 0 || hexA.length % 2 !== 0) return false;
+  if (!/^[0-9a-fA-F]+$/.test(hexA) || !/^[0-9a-fA-F]+$/.test(hexB)) return false;
   const bufA = Buffer.from(hexA, 'hex');
   const bufB = Buffer.from(hexB, 'hex');
-  if (bufA.length !== bufB.length) return false;
+  if (bufA.length !== bufB.length || bufA.length !== hexA.length / 2) return false;
   return crypto.timingSafeEqual(bufA, bufB);
 }
 

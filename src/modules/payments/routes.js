@@ -87,6 +87,7 @@ export function createPaymentsRouter(deps = {}) {
 
   const authContext = createOptionalSeekerAuthAndCsrf({ kv, config });
   const payLimiter = createScopedRateLimiter({ kv, bucket: 'payments-write', max: 60, windowSec: 600, failClosed: false });
+  const webhookLimiter = createScopedRateLimiter({ kv, bucket: 'payments-webhook', max: 200, windowSec: 600, failClosed: false });
 
   // Public payment gateway config + Talk Anonymously pricing plans (ZERO secrets)
   router.get('/config', (req, res) => {
@@ -154,9 +155,10 @@ export function createPaymentsRouter(deps = {}) {
     }),
   );
 
-  // Gateway webhook endpoint (HMAC signature verified)
+  // Gateway webhook endpoint (HMAC signature verified + burst rate limited)
   router.post(
     '/webhook',
+    webhookLimiter,
     asyncHandler(async (req, res) => {
       const sig = req.headers['x-payment-signature'] || req.headers['x-razorpay-signature'];
       const data = await service.handleWebhook({

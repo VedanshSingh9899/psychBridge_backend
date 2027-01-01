@@ -124,16 +124,18 @@ async function resolveResponderActor(req, { kv, config }) {
 
   const candidates = [];
   if (scheme === 'Bearer' && bearer) {
+    // When an explicit Bearer header is supplied, never silently fall back to ambient cookies
     candidates.push({ token: bearer, source: 'bearer', csrfCookie: null });
-  }
-  if (cookies[LISTENER_COOKIES.ACCESS]) {
-    candidates.push({ token: cookies[LISTENER_COOKIES.ACCESS], source: 'cookie', csrfCookie: LISTENER_COOKIES.CSRF });
-  }
-  if (cookies[PRO_COOKIES.ACCESS]) {
-    candidates.push({ token: cookies[PRO_COOKIES.ACCESS], source: 'cookie', csrfCookie: PRO_COOKIES.CSRF });
-  }
-  if (cookies[ADMIN_COOKIES.ACCESS]) {
-    candidates.push({ token: cookies[ADMIN_COOKIES.ACCESS], source: 'cookie', csrfCookie: ADMIN_COOKIES.CSRF });
+  } else {
+    if (cookies[LISTENER_COOKIES.ACCESS]) {
+      candidates.push({ token: cookies[LISTENER_COOKIES.ACCESS], source: 'cookie', csrfCookie: LISTENER_COOKIES.CSRF });
+    }
+    if (cookies[PRO_COOKIES.ACCESS]) {
+      candidates.push({ token: cookies[PRO_COOKIES.ACCESS], source: 'cookie', csrfCookie: PRO_COOKIES.CSRF });
+    }
+    if (cookies[ADMIN_COOKIES.ACCESS]) {
+      candidates.push({ token: cookies[ADMIN_COOKIES.ACCESS], source: 'cookie', csrfCookie: ADMIN_COOKIES.CSRF });
+    }
   }
 
   for (const c of candidates) {
@@ -180,7 +182,9 @@ async function resolveResponderActor(req, { kv, config }) {
           cookies,
         };
       }
-    } catch {
+    } catch (err) {
+      // Fail closed on Redis unavailability instead of downgrading 503 into 401
+      if (err?.statusCode === 503) throw err;
       // Try next candidate
     }
   }
@@ -193,21 +197,25 @@ function resolveTalkSeekerActor(req, { config }) {
   const authHeader = req.headers.authorization || '';
   const [scheme, bearer] = authHeader.split(' ');
 
-  const candidates = [
-    headerToken,
-    scheme === 'Bearer' && bearer ? bearer : '',
-    cookies[LISTENER_COOKIES.TALK_CASE] || '',
-  ].filter(Boolean);
+  const candidates = [];
+  if (headerToken) {
+    candidates.push({ token: headerToken, source: 'header' });
+  } else if (scheme === 'Bearer' && bearer) {
+    candidates.push({ token: bearer, source: 'header' });
+  } else if (cookies[LISTENER_COOKIES.TALK_CASE]) {
+    candidates.push({ token: cookies[LISTENER_COOKIES.TALK_CASE], source: 'cookie' });
+  }
 
-  for (const token of candidates) {
+  for (const c of candidates) {
     try {
-      const decoded = verifyScopedJwt(token, ['talk_seeker'], config);
+      const decoded = verifyScopedJwt(c.token, ['talk_seeker'], config);
       if (decoded.role === 'talk_seeker' && decoded.caseId) {
         return {
           type: 'talk_seeker',
           caseId: decoded.caseId,
           deviceId: decoded.deviceId || null,
           jti: decoded.jti,
+          authSource: c.source,
         };
       }
     } catch {
@@ -215,6 +223,16 @@ function resolveTalkSeekerActor(req, { config }) {
     }
   }
   return null;
+}
+
+function verifyTalkSeekerCookieOrigin(req, seekerActor, config) {
+  if (['GET', 'HEAD', 'OPTIONS'].includes(req.method)) return;
+  if (!seekerActor || seekerActor.authSource !== 'cookie') return;
+  const allowlist = new Set(config.CORS_ALLOWED_ORIGINS || []);
+  const origin = req.headers.origin;
+  if (origin && allowlist.size > 0 && !allowlist.has(origin)) {
+    throw httpError(403, 'CSRF_ORIGIN_MISMATCH', 'Cross-site request origin blocked.');
+  }
 }
 
 function verifyResponderCsrf(req, responder, config) {
@@ -250,7 +268,7 @@ export function createTalkNowRouter(deps = {}) {
   const router = Router();
   router.use(securityHeadersMiddleware);
 
-  const otpLimiter = createScopedRateLimiter({ kv, bucket: 'listener-otp', max: 20, windowSec: 600, failClosed: false });
+  const otpLimiter = createScopedRateLimiter({ kv, bucket: 'listener-otp', max: 20, windowSec: 600, failClosed: true });
   const joinLimiter = createScopedRateLimiter({ kv, bucket: 'talk-join', max: 30, windowSec: 600, failClosed: false });
   const msgLimiter = createScopedRateLimiter({ kv, bucket: 'talk-msg', max: 180, windowSec: 600, failClosed: false });
 
@@ -291,6 +309,7 @@ export function createTalkNowRouter(deps = {}) {
       return next();
     }
     if (seeker) {
+      verifyTalkSeekerCookieOrigin(req, seeker, config);
       req.talkActor = seeker;
       return next();
     }
@@ -479,6 +498,7 @@ export function createTalkNowRouter(deps = {}) {
 
   router.post(
     '/sessions/:id/end',
+    joinLimiter,
     requireTalkActor,
     asyncHandler(async (req, res) => {
       const data = await service.endSession(req.params.id, req.body || {}, req.talkActor);

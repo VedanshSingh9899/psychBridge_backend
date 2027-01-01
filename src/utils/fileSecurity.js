@@ -118,7 +118,7 @@ export async function inspectMagicBytes(filePath) {
 export function safeJoin(baseDir, ...segments) {
   const base = path.resolve(baseDir);
   for (const seg of segments) {
-    if (typeof seg !== 'string' || seg.includes('\0') || seg.trim() === '') {
+    if (typeof seg !== 'string' || seg.includes('\0') || seg.includes(':') || seg.trim() === '') {
       throw Object.assign(new Error('Invalid path segment'), { statusCode: 400, code: 'INVALID_PATH' });
     }
   }

@@ -85,7 +85,9 @@ export function createBookingsRouter(deps = {}) {
   router.get(
     '/practitioners/:practitionerId/availability',
     asyncHandler(async (req, res) => {
-      const data = await service.getPractitionerAvailability(req.params.practitionerId, req.query || {});
+      const data = await service.getPractitionerAvailability(req.params.practitionerId, req.query || {}, {
+        requirePublicListed: true,
+      });
       return res.json({ success: true, data });
     }),
   );

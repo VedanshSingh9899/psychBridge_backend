@@ -66,6 +66,8 @@ export default {
   PG_POOL_MAX: Number(process.env.PG_POOL_MAX) || 10,
   PG_IDLE_TIMEOUT_MS: Number(process.env.PG_IDLE_TIMEOUT_MS) || 30000,
   PG_CONN_TIMEOUT_MS: Number(process.env.PG_CONN_TIMEOUT_MS) || 10000,
+  PG_QUERY_TIMEOUT_MS: Number(process.env.PG_QUERY_TIMEOUT_MS) || 15000,
+  PG_STATEMENT_TIMEOUT_MS: Number(process.env.PG_STATEMENT_TIMEOUT_MS) || 15000,
 
   REDIS_URL: process.env.REDIS_URL || 'redis://localhost:6379',
 

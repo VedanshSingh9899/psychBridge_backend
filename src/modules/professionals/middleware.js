@@ -8,6 +8,7 @@ import multer from 'multer';
 import env from '../../config/env.js';
 import { sha256Hex } from '../../utils/crypto.js';
 import { MAX_DOC_BYTES, validateSingleExtension } from '../../utils/fileSecurity.js';
+import { incrWithWindow } from '../../utils/redisRateLimit.js';
 import { COOKIES, isJtiRevoked, parseCookies, verifyScopedJwt } from './tokens.js';
 import { DOC_KIND_SET } from './constants.js';
 import { httpError } from './validators.js';
@@ -55,12 +56,9 @@ export function createScopedRateLimiter({ kv, bucket, max, windowSec, failClosed
       }
       const ipHash = sha256Hex(req.ip || req.socket?.remoteAddress || 'unknown').slice(0, 24);
       const key = `pb:rl:${bucket}:${ipHash}`;
-      const count = await kv.incr(key);
-      if (count === 1) {
-        await kv.expire(key, windowSec);
-      }
+      const { count, remainingTtlSec } = await incrWithWindow(kv, key, windowSec);
       if (count > max) {
-        res.setHeader('Retry-After', String(windowSec));
+        res.setHeader('Retry-After', String(remainingTtlSec));
         return next(httpError(429, 'RATE_LIMITED', 'Too many requests. Please try again shortly.'));
       }
       return next();

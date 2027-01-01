@@ -17,7 +17,8 @@ import {
 } from '../../utils/crypto.js';
 import { createOtpDeliveryService } from '../../services/notifications/otpDelivery.service.js';
 import { createStorageProvider } from '../../services/storage/index.js';
-import { createRefreshTokenPair, revokeJti } from '../professionals/tokens.js';
+import { incrWithWindow } from '../../utils/redisRateLimit.js';
+import { createRefreshTokenPair, revokeJti, revokeSessionJtis } from '../professionals/tokens.js';
 import {
   httpError,
   normalizeIndianPhone,
@@ -278,8 +279,7 @@ export function createSeekersService({
           retryAfterSec: otpCooldownSec,
         });
       }
-      const sentCount = await kv.incr(hourKey);
-      if (sentCount === 1) await kv.expire(hourKey, 3600);
+      const { count: sentCount } = await incrWithWindow(kv, hourKey, 3600);
       if (sentCount > otpMaxSendsPerHour) {
         throw httpError(429, 'OTP_HOURLY_LIMIT', 'Maximum OTP requests reached for this number. Try again in an hour.');
       }
@@ -415,7 +415,10 @@ export function createSeekersService({
           throw httpError(429, 'OTP_MAX_ATTEMPTS', 'Too many incorrect attempts. Request a new 6-digit code.');
         }
         if (!timingSafeEqualHex(cached.hmac, expectedHmac)) {
-          const nextAttempts = curAttempts + 1;
+          const nextAttempts =
+            typeof kv.hIncrBy === 'function'
+              ? Number(await kv.hIncrBy(key, 'attempts', 1))
+              : curAttempts + 1;
           const locked = nextAttempts >= otpMaxAttempts;
           const dbRow = await pool.query(
             `SELECT id FROM otp_verifications
@@ -437,13 +440,18 @@ export function createSeekersService({
             await kv.del(key);
             throw httpError(429, 'OTP_MAX_ATTEMPTS', 'Too many incorrect attempts. Request a new 6-digit code.');
           }
-          await kv.hSet(key, { attempts: String(nextAttempts) });
+          if (typeof kv.hIncrBy !== 'function') {
+            await kv.hSet(key, { attempts: String(nextAttempts) });
+          }
           throw httpError(401, 'INVALID_OTP', 'Incorrect OTP code.', {
-            attemptsRemaining: otpMaxAttempts - nextAttempts,
+            attemptsRemaining: Math.max(0, otpMaxAttempts - nextAttempts),
           });
         }
 
-        await kv.del(key);
+        const consumed = await kv.del(key);
+        if (consumed === 0) {
+          throw httpError(404, 'OTP_NOT_FOUND', 'OTP has already been used or expired. Request a new 6-digit code.');
+        }
         const dbRow = await pool.query(
           `SELECT id FROM otp_verifications
            WHERE target_sha256 = $1 AND purpose = 'login' AND channel = 'phone' AND status = 'pending'
@@ -452,7 +460,7 @@ export function createSeekersService({
         );
         if (dbRow.rowCount > 0) {
           await pool.query(
-            `UPDATE otp_verifications SET status = 'verified', verified_at = now() WHERE id = $1`,
+            `UPDATE otp_verifications SET status = 'verified', verified_at = now() WHERE id = $1 AND status = 'pending'`,
             [dbRow.rows[0].id],
           );
         }
@@ -505,11 +513,14 @@ export function createSeekersService({
           attemptsRemaining: maxAtt - nextAttempts,
         });
       }
-      await pool.query(
-        `UPDATE otp_verifications SET status = 'verified', verified_at = now() WHERE id = $1`,
+      const consumedDb = await pool.query(
+        `UPDATE otp_verifications SET status = 'verified', verified_at = now() WHERE id = $1 AND status = 'pending'`,
         [row.id],
       );
       if (kvReady) await kv.del(key);
+      if (consumedDb.rowCount === 0) {
+        throw httpError(404, 'OTP_NOT_FOUND', 'OTP has already been used or expired. Request a new 6-digit code.');
+      }
     }
 
     const cleanDevice = typeof deviceUuid === 'string' ? deviceUuid.trim().slice(0, 128) : '';
@@ -676,6 +687,9 @@ export function createSeekersService({
       if (!committed) {
         await client.query('ROLLBACK').catch(() => {});
       }
+      if (err?.code === '23505') {
+        throw httpError(409, 'CONCURRENT_SIGNUP_CONFLICT', 'Account creation is already in progress. Please try signing in again.');
+      }
       throw err;
     } finally {
       client.release();
@@ -733,8 +747,7 @@ export function createSeekersService({
           retryAfterSec: otpCooldownSec,
         });
       }
-      const sentCount = await kv.incr(hourKey);
-      if (sentCount === 1) await kv.expire(hourKey, 3600);
+      const { count: sentCount } = await incrWithWindow(kv, hourKey, 3600);
       if (sentCount > otpMaxSendsPerHour) {
         throw httpError(429, 'OTP_HOURLY_LIMIT', 'Maximum OTP requests reached for this email. Try again in an hour.');
       }
@@ -867,7 +880,10 @@ export function createSeekersService({
           throw httpError(429, 'OTP_MAX_ATTEMPTS', 'Too many incorrect attempts. Request a new 6-digit code.');
         }
         if (!timingSafeEqualHex(cached.hmac, expectedHmac)) {
-          const nextAttempts = curAttempts + 1;
+          const nextAttempts =
+            typeof kv.hIncrBy === 'function'
+              ? Number(await kv.hIncrBy(key, 'attempts', 1))
+              : curAttempts + 1;
           const locked = nextAttempts >= otpMaxAttempts;
           const dbRow = await pool.query(
             `SELECT id FROM otp_verifications
@@ -889,13 +905,18 @@ export function createSeekersService({
             await kv.del(key);
             throw httpError(429, 'OTP_MAX_ATTEMPTS', 'Too many incorrect attempts. Request a new 6-digit code.');
           }
-          await kv.hSet(key, { attempts: String(nextAttempts) });
+          if (typeof kv.hIncrBy !== 'function') {
+            await kv.hSet(key, { attempts: String(nextAttempts) });
+          }
           throw httpError(401, 'INVALID_OTP', 'Incorrect OTP code.', {
-            attemptsRemaining: otpMaxAttempts - nextAttempts,
+            attemptsRemaining: Math.max(0, otpMaxAttempts - nextAttempts),
           });
         }
 
-        await kv.del(key);
+        const consumed = await kv.del(key);
+        if (consumed === 0) {
+          throw httpError(404, 'OTP_NOT_FOUND', 'OTP has already been used or expired. Request a new 6-digit code.');
+        }
         const dbRow = await pool.query(
           `SELECT id FROM otp_verifications
            WHERE target_sha256 = $1 AND purpose = 'login' AND channel = 'email' AND status = 'pending'
@@ -904,7 +925,7 @@ export function createSeekersService({
         );
         if (dbRow.rowCount > 0) {
           await pool.query(
-            `UPDATE otp_verifications SET status = 'verified', verified_at = now() WHERE id = $1`,
+            `UPDATE otp_verifications SET status = 'verified', verified_at = now() WHERE id = $1 AND status = 'pending'`,
             [dbRow.rows[0].id],
           );
         }
@@ -957,11 +978,14 @@ export function createSeekersService({
           attemptsRemaining: maxAtt - nextAttempts,
         });
       }
-      await pool.query(
-        `UPDATE otp_verifications SET status = 'verified', verified_at = now() WHERE id = $1`,
+      const consumedDb = await pool.query(
+        `UPDATE otp_verifications SET status = 'verified', verified_at = now() WHERE id = $1 AND status = 'pending'`,
         [row.id],
       );
       if (kvReady) await kv.del(key);
+      if (consumedDb.rowCount === 0) {
+        throw httpError(404, 'OTP_NOT_FOUND', 'OTP has already been used or expired. Request a new 6-digit code.');
+      }
     }
 
     const cleanDevice = typeof deviceUuid === 'string' ? deviceUuid.trim().slice(0, 128) : '';
@@ -1128,6 +1152,9 @@ export function createSeekersService({
       if (!committed) {
         await client.query('ROLLBACK').catch(() => {});
       }
+      if (err?.code === '23505') {
+        throw httpError(409, 'CONCURRENT_SIGNUP_CONFLICT', 'Account creation is already in progress. Please try signing in again.');
+      }
       throw err;
     } finally {
       client.release();
@@ -1188,8 +1215,7 @@ export function createSeekersService({
 
     if (!acc || !acc.password_hash || !passwordOk) {
       if (kvReady) {
-        const fails = await kv.incr(failKey);
-        if (fails === 1) await kv.expire(failKey, SEEKER_PASSWORD_LOCK_SEC);
+        const { count: fails } = await incrWithWindow(kv, failKey, SEEKER_PASSWORD_LOCK_SEC);
         if (fails >= SEEKER_PASSWORD_MAX_FAILS) {
           await kv.set(lockKey, '1', { EX: SEEKER_PASSWORD_LOCK_SEC });
           await kv.del(failKey);
@@ -1496,6 +1522,7 @@ export function createSeekersService({
     }
     const tokenHash = sha256Hex(rawRefreshToken);
     const client = await pool.connect();
+    let committed = false;
 
     try {
       await client.query('BEGIN');
@@ -1517,10 +1544,11 @@ export function createSeekersService({
       }
 
       if (sess.revoked_at) {
-        await client.query(
+        const revRes = await client.query(
           `UPDATE auth_sessions
            SET revoked_at = COALESCE(revoked_at, now()), revoke_reason = 'reuse_detected'
-           WHERE token_family_id = $1`,
+           WHERE token_family_id = $1
+           RETURNING access_jti`,
           [sess.token_family_id],
         );
         await writeAudit(client, {
@@ -1532,6 +1560,8 @@ export function createSeekersService({
           meta,
         });
         await client.query('COMMIT');
+        committed = true;
+        await revokeSessionJtis(kv, revRes.rows, config);
         throw httpError(401, 'SESSION_REVOKED', 'Session revoked due to token reuse. Please sign in again.');
       }
 
@@ -1552,9 +1582,12 @@ export function createSeekersService({
       });
 
       await client.query('COMMIT');
+      committed = true;
       return { tokens };
     } catch (err) {
-      await client.query('ROLLBACK').catch(() => {});
+      if (!committed) {
+        await client.query('ROLLBACK').catch(() => {});
+      }
       throw err;
     } finally {
       client.release();
@@ -1564,15 +1597,17 @@ export function createSeekersService({
   async function logoutSession(actor, rawRefreshToken, { allDevices = false } = {}) {
     await revokeJti(kv, actor.jti, actor.exp);
     if (allDevices) {
-      await pool.query(
-        `UPDATE auth_sessions SET revoked_at = now(), revoke_reason = 'logout_all' WHERE account_id = $1 AND revoked_at IS NULL`,
+      const revRes = await pool.query(
+        `UPDATE auth_sessions SET revoked_at = now(), revoke_reason = 'logout_all' WHERE account_id = $1 AND revoked_at IS NULL RETURNING access_jti`,
         [actor.accountId],
       );
+      await revokeSessionJtis(kv, revRes.rows, config);
     } else if (rawRefreshToken) {
-      await pool.query(
-        `UPDATE auth_sessions SET revoked_at = now(), revoke_reason = 'logout' WHERE refresh_token_sha256 = $1 AND account_id = $2`,
+      const revRes = await pool.query(
+        `UPDATE auth_sessions SET revoked_at = now(), revoke_reason = 'logout' WHERE refresh_token_sha256 = $1 AND account_id = $2 RETURNING access_jti`,
         [sha256Hex(rawRefreshToken), actor.accountId],
       );
+      await revokeSessionJtis(kv, revRes.rows, config);
     } else if (actor.jti) {
       await pool.query(
         `UPDATE auth_sessions SET revoked_at = now(), revoke_reason = 'logout' WHERE access_jti = $1 AND account_id = $2`,

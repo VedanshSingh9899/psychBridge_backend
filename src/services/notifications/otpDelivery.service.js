@@ -36,6 +36,12 @@ function escapeHtml(str) {
     .replace(/'/g, '&#39;');
 }
 
+function sanitizeHeaderValue(str) {
+  return String(str || '')
+    .replace(/[\r\n\x00-\x1f\x7f]+/g, ' ')
+    .trim();
+}
+
 function buildEmailHtml({ recipientName, otp, purpose, ttlMinutes, verificationUrl = null, portalLabel = 'psycBridge Practitioner Portal' }) {
   const label =
     purpose === 'password_reset'
@@ -151,6 +157,7 @@ export function createOtpDeliveryService(config = env, deps = {}) {
         }),
         signal: AbortSignal.timeout(8000),
       });
+      await res.body?.cancel?.().catch(() => {});
       if (!res.ok) {
         throw Object.assign(new Error('Failed to send SMS OTP via MSG91'), {
           statusCode: 502,
@@ -178,6 +185,7 @@ export function createOtpDeliveryService(config = env, deps = {}) {
         body: body.toString(),
         signal: AbortSignal.timeout(8000),
       });
+      await res.body?.cancel?.().catch(() => {});
       if (!res.ok) {
         throw Object.assign(new Error('Failed to send SMS OTP via Twilio'), {
           statusCode: 502,
@@ -312,7 +320,7 @@ export function createOtpDeliveryService(config = env, deps = {}) {
     const info = await emailClient.sendMail({
       from: resolveFromAddress(config),
       to: email,
-      subject: `[psycBridge] ${subject}`,
+      subject: sanitizeHeaderValue(`[psycBridge] ${subject}`),
       text: `Hi ${fullLegalName || 'Practitioner'},\n\n${message}\n\nApplication ID: ${applicationCode || 'N/A'}\n— psycBridge Clinical Quality Board`,
       html: `
         <div style="font-family: Inter, Arial, sans-serif; max-width: 520px; margin: 0 auto; color: #0A2540; padding: 24px; border: 1px solid #E2E8F0; border-radius: 10px;">
@@ -340,6 +348,7 @@ export function createOtpDeliveryService(config = env, deps = {}) {
     totalFeeInr = 0,
     videoCallUrl = null,
     bookingId = '',
+    isReminder = false,
   }) {
     const modeLabel =
       serviceMode === 'online'
@@ -372,19 +381,37 @@ export function createOtpDeliveryService(config = env, deps = {}) {
           </div>`
         : '';
 
+      const emailSubject = sanitizeHeaderValue(
+        isReminder
+          ? `psycBridge Session Reminder — ${modeLabel} with ${practitionerName} starts soon`
+          : `psycBridge Booking Confirmed — ${modeLabel} with ${practitionerName}`,
+      );
+      const emailHeadline = isReminder
+        ? 'Your consultation starts soon'
+        : 'Your consultation is confirmed';
+      const emailText = isReminder
+        ? `Hi ${seekerAlias},\n\nReminder: Your ${modeLabel} with ${practitionerName} (${practitionerTierLabel}) is scheduled for ${timeLabel}.${videoCallUrl ? `\n\nJoin your internal psycBridge video call here:\n${videoCallUrl}` : ''}\n\nBooking Ref: ${bookingId}\n— psycBridge`
+        : `Hi ${seekerAlias},\n\nYour ${modeLabel} with ${practitionerName} (${practitionerTierLabel}) is confirmed for ${timeLabel}.\nTotal Paid: ₹${totalFeeInr}${videoCallUrl ? `\n\nJoin your internal psycBridge video call here:\n${videoCallUrl}` : ''}\n\nBooking Ref: ${bookingId}\n— psycBridge`;
+      const bodyCopy = isReminder
+        ? `Hi ${safeAlias}, this is a quick reminder that your <strong>${safeMode}</strong> with <strong>${safePrac}</strong> (${safeTier}) begins at <strong>${safeTime}</strong>.`
+        : `Hi ${safeAlias}, your <strong>${safeMode}</strong> with <strong>${safePrac}</strong> (${safeTier}) is booked for <strong>${safeTime}</strong>.`;
+      const feeLine = isReminder
+        ? ''
+        : `<p style="font-size: 13px; color: #475569; margin: 8px 0;">Total Fee: <strong>₹${escapeHtml(String(totalFeeInr))}</strong></p>`;
+
       const info = await emailClient.sendMail({
         from: resolveFromAddress(config),
         to: email,
-        subject: `psycBridge Booking Confirmed — ${modeLabel} with ${practitionerName}`,
-        text: `Hi ${seekerAlias},\n\nYour ${modeLabel} with ${practitionerName} (${practitionerTierLabel}) is confirmed for ${timeLabel}.\nTotal Paid: ₹${totalFeeInr}${videoCallUrl ? `\n\nJoin your internal psycBridge video call here:\n${videoCallUrl}` : ''}\n\nBooking Ref: ${bookingId}\n— psycBridge`,
+        subject: emailSubject,
+        text: emailText,
         html: `
           <div style="font-family: Inter, Arial, sans-serif; max-width: 520px; margin: 0 auto; color: #0A2540; padding: 24px; border: 1px solid #E2E8F0; border-radius: 10px;">
-            <p style="font-size: 13px; font-weight: 700; color: #0F5257; margin: 0 0 8px;">psycBridge Care Booking</p>
-            <h2 style="font-size: 19px; margin: 0 0 12px;">Your consultation is confirmed</h2>
+            <p style="font-size: 13px; font-weight: 700; color: #0F5257; margin: 0 0 8px;">${isReminder ? 'psycBridge Session Reminder' : 'psycBridge Care Booking'}</p>
+            <h2 style="font-size: 19px; margin: 0 0 12px;">${emailHeadline}</h2>
             <p style="font-size: 14px; color: #334155; line-height: 1.5;">
-              Hi ${safeAlias}, your <strong>${safeMode}</strong> with <strong>${safePrac}</strong> (${safeTier}) is booked for <strong>${safeTime}</strong>.
+              ${bodyCopy}
             </p>
-            <p style="font-size: 13px; color: #475569; margin: 8px 0;">Total Fee: <strong>₹${escapeHtml(String(totalFeeInr))}</strong></p>
+            ${feeLine}
             ${videoBlock}
             <p style="font-size: 12px; color: #64748B; margin: 16px 0 0;">Booking Reference: ${escapeHtml(bookingId)}</p>
           </div>
@@ -402,7 +429,9 @@ export function createOtpDeliveryService(config = env, deps = {}) {
     if (phoneE164) {
       const provider = (config.SMS_PROVIDER || 'none').toLowerCase();
       const fetchFn = deps.fetchImpl || globalThis.fetch;
-      const smsText = `psycBridge booking confirmed (${modeLabel} with ${practitionerName} on ${timeLabel}).${videoCallUrl ? ` Video link: ${videoCallUrl}` : ''}`;
+      const smsText = isReminder
+        ? `Reminder: Your psycBridge ${modeLabel} with ${practitionerName} starts at ${timeLabel}.${videoCallUrl ? ` Join link: ${videoCallUrl}` : ''}`
+        : `psycBridge booking confirmed (${modeLabel} with ${practitionerName} on ${timeLabel}).${videoCallUrl ? ` Video link: ${videoCallUrl}` : ''}`;
 
       if (provider === 'twilio' && config.TWILIO_ACCOUNT_SID && config.TWILIO_AUTH_TOKEN && config.TWILIO_FROM_NUMBER) {
         const url = `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(config.TWILIO_ACCOUNT_SID)}/Messages.json`;
@@ -414,13 +443,19 @@ export function createOtpDeliveryService(config = env, deps = {}) {
           body: form.toString(),
           signal: AbortSignal.timeout(8000),
         });
-        if (res.ok) {
-          return { delivered: true, channel: 'phone', mode: 'live', provider: 'twilio', maskedTarget: maskPhone(phoneE164) };
+        await res.body?.cancel?.().catch(() => {});
+        if (!res.ok) {
+          logger.error(`[booking-notification:twilio] SMS delivery failed [status=${res.status}] target=${maskPhone(phoneE164)} booking=${bookingId}`);
+          throw Object.assign(new Error(`Failed to send booking SMS via Twilio (${res.status})`), {
+            statusCode: 502,
+            code: 'SMS_DELIVERY_FAILED',
+          });
         }
+        return { delivered: true, channel: 'phone', mode: 'live', provider: 'twilio', maskedTarget: maskPhone(phoneE164) };
       }
 
       logger.info(
-        `[booking-notification:dev_console] channel=phone target=${maskPhone(phoneE164)} mode=${serviceMode} booking=${bookingId}${videoCallUrl ? ` videoCallUrl=${videoCallUrl}` : ''}`,
+        `[booking-notification:dev_console] kind=${isReminder ? 'reminder' : 'confirmation'} channel=phone target=${maskPhone(phoneE164)} mode=${serviceMode} booking=${bookingId}${videoCallUrl ? ` videoCallUrl=${videoCallUrl}` : ''}`,
       );
       return {
         delivered: true,
@@ -433,7 +468,7 @@ export function createOtpDeliveryService(config = env, deps = {}) {
 
     if (email) {
       logger.info(
-        `[booking-notification:dev_console] channel=email target=${maskEmail(email)} mode=${serviceMode} booking=${bookingId}${videoCallUrl ? ` videoCallUrl=${videoCallUrl}` : ''}`,
+        `[booking-notification:dev_console] kind=${isReminder ? 'reminder' : 'confirmation'} channel=email target=${maskEmail(email)} mode=${serviceMode} booking=${bookingId}${videoCallUrl ? ` videoCallUrl=${videoCallUrl}` : ''}`,
       );
       return {
         delivered: true,
@@ -445,6 +480,10 @@ export function createOtpDeliveryService(config = env, deps = {}) {
     }
 
     return { delivered: false, channel: 'in_app', mode: 'in_app_only', provider: 'in_app', maskedTarget: null };
+  }
+
+  async function sendBookingReminder(params = {}) {
+    return sendBookingConfirmation({ ...params, isReminder: true });
   }
 
   return {
@@ -459,5 +498,6 @@ export function createOtpDeliveryService(config = env, deps = {}) {
     sendDocumentReviewEmail,
     sendCustomAdminEmail,
     sendBookingConfirmation,
+    sendBookingReminder,
   };
 }

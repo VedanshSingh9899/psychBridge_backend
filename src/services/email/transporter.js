@@ -9,7 +9,12 @@ let mimeCompilerPromise = null;
 
 async function getNodemailer() {
   if (!nodemailerPromise) {
-    nodemailerPromise = import('nodemailer').then((m) => m.default || m);
+    nodemailerPromise = import('nodemailer')
+      .then((m) => m.default || m)
+      .catch((err) => {
+        nodemailerPromise = null;
+        throw err;
+      });
   }
   return nodemailerPromise;
 }
@@ -17,13 +22,18 @@ async function getNodemailer() {
 // Pure in-memory RFC 2822 MIME compiler — lazily created on first email send, opens ZERO sockets.
 async function getMimeCompiler() {
   if (!mimeCompilerPromise) {
-    mimeCompilerPromise = getNodemailer().then((nodemailer) =>
-      nodemailer.createTransport({
-        streamTransport: true,
-        buffer: true,
-        newline: 'windows',
-      }),
-    );
+    mimeCompilerPromise = getNodemailer()
+      .then((nodemailer) =>
+        nodemailer.createTransport({
+          streamTransport: true,
+          buffer: true,
+          newline: 'windows',
+        }),
+      )
+      .catch((err) => {
+        mimeCompilerPromise = null;
+        throw err;
+      });
   }
   return mimeCompilerPromise;
 }
@@ -171,10 +181,14 @@ export function createEmailClient(config = env, { fetchImpl = globalThis.fetch }
     if (!forceRefresh && inFlightTokenPromise) {
       return inFlightTokenPromise;
     }
-    inFlightTokenPromise = requestNewAccessToken().finally(() => {
-      inFlightTokenPromise = null;
+    const reqPromise = requestNewAccessToken();
+    const tracked = reqPromise.finally(() => {
+      if (inFlightTokenPromise === tracked) {
+        inFlightTokenPromise = null;
+      }
     });
-    return inFlightTokenPromise;
+    inFlightTokenPromise = tracked;
+    return tracked;
   }
 
   async function postGmailMessage(accessToken, raw) {
@@ -201,8 +215,9 @@ export function createEmailClient(config = env, { fetchImpl = globalThis.fetch }
     let accessToken = await getAccessToken();
     let res = await postGmailMessage(accessToken, raw);
 
-    // Retry once on 401 in case access token was revoked early
+    // Retry once on 401 in case access token was revoked early (cancel unread body to release socket)
     if (res.status === 401) {
+      await res.body?.cancel?.().catch(() => {});
       cachedAccessToken = null;
       cachedExpiresAtMs = 0;
       accessToken = await getAccessToken({ forceRefresh: true });

@@ -26,9 +26,14 @@ const DEFAULT_JWKS_TTL_MS = 60 * 60 * 1000; // 1 hour fallback if Cache-Control 
 
 // In-memory JWKS key cache keyed by JWKS URL (auto-refreshes on TTL expiry or unknown kid)
 const jwksCache = new Map();
+const inFlightJwksFetches = new Map();
+const lastForceRefreshAt = new Map();
+const JWKS_FORCE_REFRESH_COOLDOWN_MS = 30_000;
 
 export function clearGoogleJwksCache() {
   jwksCache.clear();
+  inFlightJwksFetches.clear();
+  lastForceRefreshAt.clear();
 }
 
 function decodeJwtSection(segment) {
@@ -56,30 +61,57 @@ async function fetchGoogleJwksKeys({ jwksUrl = GOOGLE_JWKS_URL, fetchImpl = glob
     return cached.keys;
   }
 
-  let res;
-  try {
-    res = await fetchImpl(jwksUrl, {
-      method: 'GET',
-      headers: { Accept: 'application/json' },
-      signal: AbortSignal.timeout(8_000),
+  if (forceRefresh && cached) {
+    const lastForced = lastForceRefreshAt.get(jwksUrl) || 0;
+    if (now - lastForced < JWKS_FORCE_REFRESH_COOLDOWN_MS) {
+      return cached.keys;
+    }
+    lastForceRefreshAt.set(jwksUrl, now);
+  }
+
+  // Deduplicate concurrent outbound JWKS fetches for the same URL when using default global fetch
+  const canDedupe = fetchImpl === globalThis.fetch;
+  if (canDedupe && inFlightJwksFetches.has(jwksUrl)) {
+    return inFlightJwksFetches.get(jwksUrl);
+  }
+
+  const fetchPromise = (async () => {
+    let res;
+    try {
+      res = await fetchImpl(jwksUrl, {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+        signal: AbortSignal.timeout(8_000),
+      });
+    } catch (err) {
+      logger.error(`[oauth:google] JWKS fetch error: ${err.message}`);
+      throw httpError(502, 'OAUTH_JWKS_FETCH_FAILED', 'Unable to fetch Google signing keys.');
+    }
+
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok || !Array.isArray(body?.keys) || body.keys.length === 0) {
+      logger.warn(`[oauth:google] JWKS fetch invalid [status=${res.status}]`);
+      throw httpError(502, 'OAUTH_JWKS_FETCH_FAILED', 'Google signing keys could not be loaded.');
+    }
+
+    const ttlMs = parseCacheMaxAgeMs(res.headers?.get?.('cache-control'));
+    jwksCache.set(jwksUrl, {
+      keys: body.keys,
+      expiresAt: Date.now() + ttlMs,
     });
-  } catch (err) {
-    logger.error(`[oauth:google] JWKS fetch error: ${err.message}`);
-    throw httpError(502, 'OAUTH_JWKS_FETCH_FAILED', 'Unable to fetch Google signing keys.');
+    return body.keys;
+  })();
+
+  if (canDedupe) {
+    inFlightJwksFetches.set(jwksUrl, fetchPromise);
+    fetchPromise.finally(() => {
+      if (inFlightJwksFetches.get(jwksUrl) === fetchPromise) {
+        inFlightJwksFetches.delete(jwksUrl);
+      }
+    });
   }
 
-  const body = await res.json().catch(() => ({}));
-  if (!res.ok || !Array.isArray(body?.keys) || body.keys.length === 0) {
-    logger.warn(`[oauth:google] JWKS fetch invalid [status=${res.status}]`);
-    throw httpError(502, 'OAUTH_JWKS_FETCH_FAILED', 'Google signing keys could not be loaded.');
-  }
-
-  const ttlMs = parseCacheMaxAgeMs(res.headers?.get?.('cache-control'));
-  jwksCache.set(jwksUrl, {
-    keys: body.keys,
-    expiresAt: now + ttlMs,
-  });
-  return body.keys;
+  return fetchPromise;
 }
 
 async function verifyIdTokenRs256Signature({ signingInput, signatureB64Url, kid, jwksUrl, fetchImpl }) {
@@ -162,6 +194,9 @@ export async function verifyGoogleIdToken(
   const nowSec = Math.floor(Date.now() / 1000);
   if (typeof claims.exp !== 'number' || claims.exp + 60 < nowSec) {
     throw httpError(401, 'OAUTH_INVALID_ID_TOKEN', 'Google identity token has expired.');
+  }
+  if (typeof claims.nbf === 'number' && claims.nbf - 60 > nowSec) {
+    throw httpError(401, 'OAUTH_INVALID_ID_TOKEN', 'Google identity token is not yet valid.');
   }
   if (!claims.sub || typeof claims.sub !== 'string') {
     throw httpError(401, 'OAUTH_INVALID_ID_TOKEN', 'Google identity token is missing subject.');

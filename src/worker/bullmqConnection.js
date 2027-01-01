@@ -7,6 +7,7 @@ import env from '../config/env.js';
 import logger from '../utils/logger.js';
 
 let sharedProducerClient = null;
+let inFlightProducerPromise = null;
 let ioredisCtorPromise = null;
 const registeredClosables = new Set();
 
@@ -65,20 +66,34 @@ export async function getSharedBullmqProducerConnection(config = env) {
   if (sharedProducerClient && sharedProducerClient.status !== 'end') {
     return sharedProducerClient;
   }
+  if (inFlightProducerPromise) {
+    return inFlightProducerPromise;
+  }
 
-  const IORedis = await loadIORedis();
-  const opts = buildBullmqConnectionOptions(config.REDIS_URL);
-  const client = new IORedis(opts);
+  inFlightProducerPromise = (async () => {
+    const IORedis = await loadIORedis();
+    const opts = buildBullmqConnectionOptions(config.REDIS_URL);
+    const client = new IORedis(opts);
 
-  client.on('error', (err) => {
-    logger.warn(`[bullmq:redis] producer connection error: ${err.message}`);
+    client.on('error', (err) => {
+      logger.warn(`[bullmq:redis] producer connection error: ${err.message}`);
+    });
+    client.on('ready', () => {
+      logger.info('[bullmq:redis] shared producer connection ready');
+    });
+    client.on('end', () => {
+      if (sharedProducerClient === client) {
+        sharedProducerClient = null;
+      }
+    });
+
+    sharedProducerClient = client;
+    return sharedProducerClient;
+  })().finally(() => {
+    inFlightProducerPromise = null;
   });
-  client.on('ready', () => {
-    logger.info('[bullmq:redis] shared producer connection ready');
-  });
 
-  sharedProducerClient = client;
-  return sharedProducerClient;
+  return inFlightProducerPromise;
 }
 
 /**

@@ -35,6 +35,7 @@ import { httpError } from '../professionals/validators.js';
 import { buildInternalVideoCallLink, createVideoService } from '../video/service.js';
 import {
   computeBookableSlotsForDate,
+  istDateMinutesToUtcDate,
   validateAvailabilitySlotInput,
   validatePractitionerAvailabilityForWindow,
 } from './availability.js';
@@ -359,7 +360,7 @@ export function createBookingsService({
   // --------------------------------------------------------------------------
   // 2. PRACTITIONER AVAILABILITY SLOTS (PUBLIC LOOKUP + PRACTITIONER CRUD)
   // --------------------------------------------------------------------------
-  async function getPractitionerAvailability(practitionerId, query = {}) {
+  async function getPractitionerAvailability(practitionerId, query = {}, { requirePublicListed = false } = {}) {
     if (!UUID_RE.test(String(practitionerId || ''))) {
       throw httpError(404, 'PRACTITIONER_NOT_FOUND', 'Practitioner not found.');
     }
@@ -378,6 +379,12 @@ export function createBookingsService({
         throw httpError(404, 'PRACTITIONER_NOT_FOUND', 'Practitioner not found.');
       }
       const prac = pracRes.rows[0];
+      if (
+        requirePublicListed &&
+        (prac.status !== 'active' || prac.verification_stage !== 'verified' || !prac.is_publicly_listed)
+      ) {
+        throw httpError(404, 'PRACTITIONER_NOT_FOUND', 'Practitioner not found.');
+      }
       const slotRes = await pool.query(
         `SELECT id, practitioner_id, day_of_week, specific_date, start_time_ist, end_time_ist,
                 slot_duration_min, modality, is_blocked, timezone, is_active, created_at
@@ -389,25 +396,47 @@ export function createBookingsService({
 
       let bookableSlots = null;
       if (query.date) {
+        const cleanDateStr = String(query.date).trim();
         const serviceMode = String(query.serviceMode || 'online').trim().toLowerCase();
         if (!CLIENT_SERVICE_MODE_SET.has(serviceMode)) {
           throw httpError(400, 'INVALID_SERVICE_MODE', 'serviceMode must be one of: online, offline, at_home.');
         }
-        const bookedRes = await pool.query(
-          `SELECT scheduled_start_at, scheduled_end_at
-           FROM consultation_bookings
-           WHERE practitioner_id = $1
-             AND status IN ('pending_payment', 'requested', 'confirmed', 'in_progress')
-             AND (expires_at IS NULL OR expires_at > $2::timestamptz OR status IN ('confirmed', 'in_progress'))`,
-          [practitionerId, nowFn().toISOString()],
-        );
-        bookableSlots = computeBookableSlotsForDate({
-          dateStr: String(query.date).trim(),
-          serviceMode,
-          slots: slotRes.rows,
-          bookedWindows: bookedRes.rows,
-          nowDate: nowFn(),
+
+        // Validate calendar date early (blocks impossible dates like 2026-02-31) and compute exact IST day window
+        const dayStartUtc = istDateMinutesToUtcDate(cleanDateStr, 0);
+        const dayEndUtc = istDateMinutesToUtcDate(cleanDateStr, 24 * 60);
+
+        const availMode = String(prac.availability_mode || 'scheduled_only').toLowerCase();
+        const pracTier = PRACTITIONER_TIER_SET.has(prac.practitioner_tier)
+          ? prac.practitioner_tier
+          : 'psychologist';
+        const offeredModes = normalizeClientServiceModes({
+          serviceModes: prac.service_modes,
+          consultationMode: prac.consultation_mode,
+          tier: pracTier,
         });
+
+        if (['paused', 'full'].includes(availMode) || !offeredModes.includes(serviceMode)) {
+          bookableSlots = [];
+        } else {
+          const bookedRes = await pool.query(
+            `SELECT scheduled_start_at, scheduled_end_at
+             FROM consultation_bookings
+             WHERE practitioner_id = $1
+               AND status IN ('pending_payment', 'requested', 'confirmed', 'in_progress')
+               AND (expires_at IS NULL OR expires_at > $2::timestamptz OR status IN ('confirmed', 'in_progress'))
+               AND scheduled_start_at < $4::timestamptz
+               AND scheduled_end_at > $3::timestamptz`,
+            [practitionerId, nowFn().toISOString(), dayStartUtc.toISOString(), dayEndUtc.toISOString()],
+          );
+          bookableSlots = computeBookableSlotsForDate({
+            dateStr: cleanDateStr,
+            serviceMode,
+            slots: slotRes.rows,
+            bookedWindows: bookedRes.rows,
+            nowDate: nowFn(),
+          });
+        }
       }
 
       return {
@@ -858,6 +887,7 @@ export function createBookingsService({
     }
 
     let resultPayload = null;
+    const expiredHoldIds = [];
 
     try {
       await client.query('BEGIN');
@@ -951,6 +981,11 @@ export function createBookingsService({
         [practitionerId, startDate.toISOString(), endDate.toISOString(), now.toISOString()],
       );
       for (const expiredHold of staleRes.rows || []) {
+        expiredHoldIds.push(expiredHold.id);
+        await client.query(
+          `UPDATE payment_orders SET status = 'expired' WHERE booking_id = $1 AND status = 'created'`,
+          [expiredHold.id],
+        );
         await recordStatusHistory(client, {
           bookingId: expiredHold.id,
           fromStatus: BOOKING_STATUS.PENDING_PAYMENT,
@@ -1140,6 +1175,10 @@ export function createBookingsService({
       client.release();
     }
 
+    for (const staleId of expiredHoldIds) {
+      await cancelScheduledBookingJobs(staleId);
+    }
+
     await schedulePostBookingCreationJobs({
       bookingId: resultPayload.booking.id,
       expiresAt: resultPayload.booking.expiresAt,
@@ -1162,6 +1201,24 @@ export function createBookingsService({
     }
     const limit = Math.max(1, Math.min(100, Number.parseInt(String(query.limit || '30'), 10) || 30));
     const offset = Math.max(0, Number.parseInt(String(query.offset || '0'), 10) || 0);
+    const fromDate = query.from ? new Date(query.from) : null;
+    const fromIso = fromDate && !Number.isNaN(fromDate.getTime()) ? fromDate.toISOString() : null;
+    const toDate = query.to ? new Date(query.to) : null;
+    const toIso = toDate && !Number.isNaN(toDate.getTime()) ? toDate.toISOString() : null;
+
+    const where = ['b.seeker_account_id = $1'];
+    const params = [seekerAccountId];
+    const pushParam = (val) => {
+      params.push(val);
+      return `$${params.length}`;
+    };
+    if (statusFilter) where.push(`b.status = ${pushParam(statusFilter)}`);
+    if (modeFilter) where.push(`b.service_mode = ${pushParam(modeFilter)}`);
+    if (fromIso) where.push(`b.scheduled_start_at >= ${pushParam(fromIso)}::timestamptz`);
+    if (toIso) where.push(`b.scheduled_start_at <= ${pushParam(toIso)}::timestamptz`);
+
+    const limitParam = pushParam(limit);
+    const offsetParam = pushParam(offset);
 
     try {
       const res = await pool.query(
@@ -1176,31 +1233,51 @@ export function createBookingsService({
                 b.status, b.created_at,
                 p.full_legal_name AS practitioner_name, p.public_alias AS practitioner_alias,
                 p.category AS practitioner_category, p.base_city AS practitioner_city,
-                addr.clinic_name, addr.city AS clinic_city
+                addr.clinic_name, addr.city AS clinic_city,
+                COUNT(*) OVER()::int AS _total_count
          FROM consultation_bookings b
          JOIN practitioner_profiles p ON p.account_id = b.practitioner_id
          LEFT JOIN practitioner_addresses addr
            ON addr.practitioner_id = b.practitioner_id AND addr.address_kind = 'practice_clinic' AND addr.is_public = TRUE
-         WHERE b.seeker_account_id = $1
+         WHERE ${where.join(' AND ')}
          ORDER BY b.created_at DESC
-         LIMIT 200`,
-        [seekerAccountId],
+         LIMIT ${limitParam} OFFSET ${offsetParam}`,
+        params,
       );
 
-      let rows = res.rows;
-      if (statusFilter) rows = rows.filter((r) => r.status === statusFilter);
-      if (modeFilter) rows = rows.filter((r) => r.service_mode === modeFilter);
-      if (query.from) {
-        const fromMs = new Date(query.from).getTime();
-        if (!Number.isNaN(fromMs)) rows = rows.filter((r) => new Date(r.scheduled_start_at).getTime() >= fromMs);
+      let paged;
+      let total;
+      if (res.rows.length > 0 && res.rows[0]._total_count !== undefined) {
+        paged = res.rows;
+        total = Number(res.rows[0]._total_count);
+      } else if (res.rows.length === 0) {
+        paged = [];
+        total = 0;
+        if (offset > 0) {
+          const cntRes = await pool
+            .query(
+              `SELECT COUNT(*)::int AS total FROM consultation_bookings b WHERE ${where.join(' AND ')}`,
+              params.slice(0, params.length - 2),
+            )
+            .catch(() => null);
+          total = Number(cntRes?.rows?.[0]?.total || 0);
+        }
+      } else {
+        // Fallback for minimal test doubles that ignore SQL filters/pagination
+        let rows = res.rows;
+        if (statusFilter) rows = rows.filter((r) => r.status === statusFilter);
+        if (modeFilter) rows = rows.filter((r) => r.service_mode === modeFilter);
+        if (fromIso) {
+          const fromMs = new Date(fromIso).getTime();
+          rows = rows.filter((r) => new Date(r.scheduled_start_at).getTime() >= fromMs);
+        }
+        if (toIso) {
+          const toMs = new Date(toIso).getTime();
+          rows = rows.filter((r) => new Date(r.scheduled_start_at).getTime() <= toMs);
+        }
+        total = rows.length;
+        paged = rows.slice(offset, offset + limit);
       }
-      if (query.to) {
-        const toMs = new Date(query.to).getTime();
-        if (!Number.isNaN(toMs)) rows = rows.filter((r) => new Date(r.scheduled_start_at).getTime() <= toMs);
-      }
-
-      const total = rows.length;
-      const paged = rows.slice(offset, offset + limit);
 
       return {
         items: paged.map((r) => {
@@ -1265,6 +1342,24 @@ export function createBookingsService({
     }
     const limit = Math.max(1, Math.min(100, Number.parseInt(String(query.limit || '30'), 10) || 30));
     const offset = Math.max(0, Number.parseInt(String(query.offset || '0'), 10) || 0);
+    const fromDate = query.from ? new Date(query.from) : null;
+    const fromIso = fromDate && !Number.isNaN(fromDate.getTime()) ? fromDate.toISOString() : null;
+    const toDate = query.to ? new Date(query.to) : null;
+    const toIso = toDate && !Number.isNaN(toDate.getTime()) ? toDate.toISOString() : null;
+
+    const where = ['b.practitioner_id = $1'];
+    const params = [practitionerAccountId];
+    const pushParam = (val) => {
+      params.push(val);
+      return `$${params.length}`;
+    };
+    if (statusFilter) where.push(`b.status = ${pushParam(statusFilter)}`);
+    if (modeFilter) where.push(`b.service_mode = ${pushParam(modeFilter)}`);
+    if (fromIso) where.push(`b.scheduled_start_at >= ${pushParam(fromIso)}::timestamptz`);
+    if (toIso) where.push(`b.scheduled_start_at <= ${pushParam(toIso)}::timestamptz`);
+
+    const limitParam = pushParam(limit);
+    const offsetParam = pushParam(offset);
 
     try {
       const res = await pool.query(
@@ -1276,29 +1371,48 @@ export function createBookingsService({
                 b.expires_at, b.confirmed_at, b.started_at, b.completed_at,
                 b.cancelled_at, b.cancellation_reason, b.expired_at, b.no_show_at,
                 b.status, b.created_at,
-                sp.display_alias AS seeker_alias
+                sp.display_alias AS seeker_alias,
+                COUNT(*) OVER()::int AS _total_count
          FROM consultation_bookings b
          LEFT JOIN seeker_profiles sp ON sp.account_id = b.seeker_account_id
-         WHERE b.practitioner_id = $1
+         WHERE ${where.join(' AND ')}
          ORDER BY b.scheduled_start_at ASC
-         LIMIT 200`,
-        [practitionerAccountId],
+         LIMIT ${limitParam} OFFSET ${offsetParam}`,
+        params,
       );
 
-      let rows = res.rows;
-      if (statusFilter) rows = rows.filter((r) => r.status === statusFilter);
-      if (modeFilter) rows = rows.filter((r) => r.service_mode === modeFilter);
-      if (query.from) {
-        const fromMs = new Date(query.from).getTime();
-        if (!Number.isNaN(fromMs)) rows = rows.filter((r) => new Date(r.scheduled_start_at).getTime() >= fromMs);
+      let paged;
+      let total;
+      if (res.rows.length > 0 && res.rows[0]._total_count !== undefined) {
+        paged = res.rows;
+        total = Number(res.rows[0]._total_count);
+      } else if (res.rows.length === 0) {
+        paged = [];
+        total = 0;
+        if (offset > 0) {
+          const cntRes = await pool
+            .query(
+              `SELECT COUNT(*)::int AS total FROM consultation_bookings b WHERE ${where.join(' AND ')}`,
+              params.slice(0, params.length - 2),
+            )
+            .catch(() => null);
+          total = Number(cntRes?.rows?.[0]?.total || 0);
+        }
+      } else {
+        let rows = res.rows;
+        if (statusFilter) rows = rows.filter((r) => r.status === statusFilter);
+        if (modeFilter) rows = rows.filter((r) => r.service_mode === modeFilter);
+        if (fromIso) {
+          const fromMs = new Date(fromIso).getTime();
+          rows = rows.filter((r) => new Date(r.scheduled_start_at).getTime() >= fromMs);
+        }
+        if (toIso) {
+          const toMs = new Date(toIso).getTime();
+          rows = rows.filter((r) => new Date(r.scheduled_start_at).getTime() <= toMs);
+        }
+        total = rows.length;
+        paged = rows.slice(offset, offset + limit);
       }
-      if (query.to) {
-        const toMs = new Date(query.to).getTime();
-        if (!Number.isNaN(toMs)) rows = rows.filter((r) => new Date(r.scheduled_start_at).getTime() <= toMs);
-      }
-
-      const total = rows.length;
-      const paged = rows.slice(offset, offset + limit);
 
       return {
         items: paged.map((r) => {
@@ -1538,6 +1652,11 @@ export function createBookingsService({
       );
       cancelledAt = upd.rows[0]?.cancelled_at || nowIso;
 
+      await client.query(
+        `UPDATE payment_orders SET status = 'expired' WHERE booking_id = $1 AND status = 'created'`,
+        [bookingId],
+      );
+
       await recordStatusHistory(client, {
         bookingId,
         fromStatus: b.status,
@@ -1615,7 +1734,7 @@ export function createBookingsService({
       }
       const row = checkRes.rows[0];
       if (
-        row.status === BOOKING_STATUS.PENDING_PAYMENT &&
+        EXPIRABLE_BOOKING_STATUSES.has(row.status) &&
         Number(row.fee_inr || 0) > 0 &&
         row.payment_status !== 'paid'
       ) {
@@ -1740,6 +1859,9 @@ export function createBookingsService({
       client.release();
     }
 
+    if (targetStatus === BOOKING_STATUS.COMPLETED || targetStatus === BOOKING_STATUS.NO_SHOW) {
+      await cancelScheduledBookingJobs(bookingId);
+    }
     if (closedVideoSessions.length > 0) {
       await video.closeProviderRoomsBestEffort(closedVideoSessions, reason || `booking_${targetStatus}`);
     }
@@ -1809,6 +1931,11 @@ export function createBookingsService({
         [bookingId, nowIso],
       );
 
+      await client.query(
+        `UPDATE payment_orders SET status = 'expired' WHERE booking_id = $1 AND status = 'created'`,
+        [bookingId],
+      );
+
       await recordStatusHistory(client, {
         bookingId,
         fromStatus: b.status,
@@ -1870,15 +1997,21 @@ export function createBookingsService({
       );
 
       let expiredCount = 0;
+      let failedCount = 0;
       const expiredIds = [];
       for (const r of dueRes.rows) {
-        const res = await expireBooking(r.id, { reason: 'payment_hold_expired', actorRole });
-        if (res.expired) {
-          expiredCount += 1;
-          expiredIds.push(r.id);
+        try {
+          const res = await expireBooking(r.id, { reason: 'payment_hold_expired', actorRole });
+          if (res.expired) {
+            expiredCount += 1;
+            expiredIds.push(r.id);
+          }
+        } catch (itemErr) {
+          failedCount += 1;
+          logger.warn(`[bookings] sweep expireBooking failed for booking=${r.id}: ${itemErr.message}`);
         }
       }
-      return { scanned: dueRes.rowCount, expiredCount, expiredIds };
+      return { scanned: dueRes.rowCount, expiredCount, failedCount, expiredIds };
     } catch (err) {
       throw mapDatabaseError(err, 'bookings:expireStaleBookings');
     }
@@ -1895,6 +2028,10 @@ export function createBookingsService({
     } catch (err) {
       throw mapDatabaseError(err, 'bookings:sendSessionReminder');
     }
+
+    let notifyPayload = null;
+    let claimedAtIso = null;
+    let committed = false;
 
     try {
       await client.query('BEGIN');
@@ -1916,24 +2053,28 @@ export function createBookingsService({
       );
       if (res.rowCount === 0) {
         await client.query('COMMIT');
+        committed = true;
         return { sent: false, skipped: true, reason: 'not_found' };
       }
       const b = res.rows[0];
       if (b.status !== BOOKING_STATUS.CONFIRMED) {
         await client.query('COMMIT');
+        committed = true;
         return { sent: false, skipped: true, reason: `status_${b.status}` };
       }
       if (b.reminder_sent_at) {
         await client.query('COMMIT');
+        committed = true;
         return { sent: false, skipped: true, reason: 'already_sent', reminderSentAt: b.reminder_sent_at };
       }
       if (new Date(b.scheduled_start_at).getTime() <= nowFn().getTime()) {
         await client.query('COMMIT');
+        committed = true;
         return { sent: false, skipped: true, reason: 'already_started' };
       }
 
       const tierMeta = getTierMeta(b.practitioner_tier);
-      const notifyPayload = {
+      notifyPayload = {
         email: b.seeker_email || null,
         phoneE164: b.seeker_phone || null,
         seekerAlias: b.seeker_alias || 'Client',
@@ -1947,41 +2088,56 @@ export function createBookingsService({
         isReminder: true,
       };
 
-      const sendFn =
-        typeof deliverySvc?.sendBookingReminder === 'function'
-          ? deliverySvc.sendBookingReminder.bind(deliverySvc)
-          : typeof deliverySvc?.sendBookingConfirmation === 'function'
-            ? deliverySvc.sendBookingConfirmation.bind(deliverySvc)
-            : null;
-
-      let delivery = { delivered: false, channel: 'in_app', mode: 'in_app_only' };
-      if (sendFn) {
-        delivery = await sendFn(notifyPayload);
-      }
-
-      const nowIso = nowFn().toISOString();
+      // Atomically claim reminder_sent_at and release the DB lock BEFORE making external email/SMS HTTP calls.
+      claimedAtIso = nowFn().toISOString();
       await client.query(
         `UPDATE consultation_bookings SET reminder_sent_at = $2::timestamptz WHERE id = $1`,
-        [bookingId, nowIso],
+        [bookingId, claimedAtIso],
       );
-
-      await writeAudit(client, {
-        actorId: null,
-        actorRole,
-        action: 'BOOKING_REMINDER_SENT',
-        targetType: 'consultation_booking',
-        targetId: bookingId,
-        metadata: { channel: delivery?.channel || 'in_app', mode: delivery?.mode || 'unknown' },
-      });
-
       await client.query('COMMIT');
-      return { sent: true, skipped: false, bookingId, reminderSentAt: nowIso, delivery };
+      committed = true;
     } catch (err) {
-      await client.query('ROLLBACK').catch(() => {});
+      if (!committed) {
+        await client.query('ROLLBACK').catch(() => {});
+      }
       throw mapDatabaseError(err, 'bookings:sendSessionReminder');
     } finally {
       client.release();
     }
+
+    const sendFn =
+      typeof deliverySvc?.sendBookingReminder === 'function'
+        ? deliverySvc.sendBookingReminder.bind(deliverySvc)
+        : typeof deliverySvc?.sendBookingConfirmation === 'function'
+          ? deliverySvc.sendBookingConfirmation.bind(deliverySvc)
+          : null;
+
+    let delivery = { delivered: false, channel: 'in_app', mode: 'in_app_only' };
+    if (sendFn) {
+      try {
+        delivery = await sendFn(notifyPayload);
+      } catch (sendErr) {
+        // Release claim so BullMQ can cleanly retry transient email/SMS outages
+        await pool
+          .query(`UPDATE consultation_bookings SET reminder_sent_at = $2::timestamptz WHERE id = $1`, [
+            bookingId,
+            null,
+          ])
+          .catch(() => {});
+        throw sendErr;
+      }
+    }
+
+    await writeAudit(pool, {
+      actorId: null,
+      actorRole,
+      action: 'BOOKING_REMINDER_SENT',
+      targetType: 'consultation_booking',
+      targetId: bookingId,
+      metadata: { channel: delivery?.channel || 'in_app', mode: delivery?.mode || 'unknown' },
+    }).catch(() => {});
+
+    return { sent: true, skipped: false, bookingId, reminderSentAt: claimedAtIso, delivery };
   }
 
   async function dispatchDueReminders({ leadMinutes = null, limit = 50, actorRole = 'worker' } = {}) {
@@ -2001,15 +2157,21 @@ export function createBookingsService({
       );
 
       let sentCount = 0;
+      let failedCount = 0;
       const sentIds = [];
       for (const r of dueRes.rows) {
-        const res = await sendSessionReminder(r.id, { actorRole });
-        if (res.sent) {
-          sentCount += 1;
-          sentIds.push(r.id);
+        try {
+          const res = await sendSessionReminder(r.id, { actorRole });
+          if (res.sent) {
+            sentCount += 1;
+            sentIds.push(r.id);
+          }
+        } catch (itemErr) {
+          failedCount += 1;
+          logger.warn(`[bookings] sweep sendSessionReminder failed for booking=${r.id}: ${itemErr.message}`);
         }
       }
-      return { scanned: dueRes.rowCount, sentCount, sentIds };
+      return { scanned: dueRes.rowCount, sentCount, failedCount, sentIds };
     } catch (err) {
       throw mapDatabaseError(err, 'bookings:dispatchDueReminders');
     }

@@ -18,6 +18,7 @@ import {
   timingSafeEqualHex,
 } from '../../utils/crypto.js';
 import { getTalkAnonymouslyPlan } from '../payments/gateway.js';
+import { incrWithWindow } from '../../utils/redisRateLimit.js';
 import { revokeJti } from '../professionals/tokens.js';
 import { httpError, normalizeEmail, normalizeIndianPhone } from '../professionals/validators.js';
 
@@ -144,6 +145,7 @@ export function createTalkNowService({ pool, kv, otpDelivery = null, config = en
   const queueCap = Number(config.TALK_NOW_QUEUE_CAP) || 50;
   const otpTtlSec = Math.max(120, Number(config.OTP_EXPIRATION) || 600);
   const otpMaxAttempts = Math.max(3, Number(config.OTP_MAX_ATTEMPTS) || 5);
+  const otpMaxSendsPerHour = Math.max(1, Number(config.OTP_MAX_SENDS_PER_HOUR) || 5);
   const otpCooldownSec =
     config.NODE_ENV === 'test' ? 0 : Math.max(0, Number(config.OTP_RESEND_COOLDOWN_SEC ?? 30));
   const freeWindowSec =
@@ -187,6 +189,7 @@ export function createTalkNowService({ pool, kv, otpDelivery = null, config = en
     const targetHash = sha256Hex(`${channel}:${target}`);
     const otpKey = `pb:listener:otp:${targetHash}`;
     const cdKey = `pb:listener:otp:cd:${targetHash}`;
+    const hourKey = `pb:rl:listener:otp:${targetHash}`;
 
     if (otpCooldownSec > 0) {
       const onCooldown = await kv.get(cdKey);
@@ -195,6 +198,11 @@ export function createTalkNowService({ pool, kv, otpDelivery = null, config = en
           retry_after_sec: otpCooldownSec,
         });
       }
+    }
+
+    const { count: sentCount } = await incrWithWindow(kv, hourKey, 3600);
+    if (sentCount > otpMaxSendsPerHour) {
+      throw httpError(429, 'OTP_HOURLY_LIMIT', 'Maximum OTP requests reached for this contact. Try again in an hour.');
     }
 
     // Verify existing account role isolation before sending OTP
@@ -231,6 +239,7 @@ export function createTalkNowService({ pool, kv, otpDelivery = null, config = en
       portalLabel: 'psycBridge Listener Desk',
     });
 
+    const nowMs = Date.now();
     await kv.set(
       otpKey,
       JSON.stringify({
@@ -239,7 +248,8 @@ export function createTalkNowService({ pool, kv, otpDelivery = null, config = en
         otpHmac,
         displayName,
         attempts: 0,
-        createdAt: Date.now(),
+        createdAt: nowMs,
+        expiresAt: nowMs + otpTtlSec * 1000,
       }),
       { EX: otpTtlSec },
     );
@@ -284,6 +294,11 @@ export function createTalkNowService({ pool, kv, otpDelivery = null, config = en
       throw httpError(401, 'OTP_EXPIRED', 'Verification code expired. Please request a new code.');
     }
 
+    if (rec.expiresAt && Date.now() > Number(rec.expiresAt)) {
+      await kv.del(otpKey).catch(() => {});
+      throw httpError(401, 'OTP_EXPIRED', 'Verification code expired. Please request a new code.');
+    }
+
     const expectedHmac = hmacSha256Hex(`${channel}:${target}:${code}`, resolveOtpSecret(config));
     if (!timingSafeEqualHex(expectedHmac, rec.otpHmac)) {
       const nextAttempts = Number(rec.attempts || 0) + 1;
@@ -291,14 +306,20 @@ export function createTalkNowService({ pool, kv, otpDelivery = null, config = en
         await kv.del(otpKey).catch(() => {});
         throw httpError(429, 'OTP_LOCKED', 'Too many incorrect attempts. Request a fresh verification code.');
       }
-      await kv.set(otpKey, JSON.stringify({ ...rec, attempts: nextAttempts }), { EX: otpTtlSec }).catch(() => {});
+      // Preserve remaining OTP TTL so failed guesses never extend code lifetime
+      const expiresAtMs = Number(rec.expiresAt || (Number(rec.createdAt || Date.now()) + otpTtlSec * 1000));
+      const remainingSec = Math.max(1, Math.ceil((expiresAtMs - Date.now()) / 1000));
+      await kv.set(otpKey, JSON.stringify({ ...rec, attempts: nextAttempts, expiresAt: expiresAtMs }), { EX: remainingSec }).catch(() => {});
       throw httpError(401, 'INVALID_OTP', 'Incorrect verification code.', {
         attemptsRemaining: otpMaxAttempts - nextAttempts,
       });
     }
 
-    // Consume OTP immediately (single-use)
-    await kv.del(otpKey).catch(() => {});
+    // Consume OTP atomically (single-use; prevents concurrent replay)
+    const consumed = await kv.del(otpKey);
+    if (consumed === 0) {
+      throw httpError(401, 'OTP_EXPIRED', 'Verification code expired or was already used. Send a new code.');
+    }
 
     const client = await pool.connect();
     try {
@@ -306,8 +327,8 @@ export function createTalkNowService({ pool, kv, otpDelivery = null, config = en
 
       const accRes = await client.query(
         channel === 'email'
-          ? `SELECT id, primary_role, email, phone_e164, status FROM accounts WHERE email = $1 LIMIT 1`
-          : `SELECT id, primary_role, email, phone_e164, status FROM accounts WHERE phone_e164 = $1 LIMIT 1`,
+          ? `SELECT id, primary_role, email, phone_e164, status FROM accounts WHERE email = $1 LIMIT 1 FOR UPDATE`
+          : `SELECT id, primary_role, email, phone_e164, status FROM accounts WHERE phone_e164 = $1 LIMIT 1 FOR UPDATE`,
         [target],
       );
 
@@ -384,6 +405,9 @@ export function createTalkNowService({ pool, kv, otpDelivery = null, config = en
       };
     } catch (err) {
       await client.query('ROLLBACK').catch(() => {});
+      if (err?.code === '23505') {
+        throw httpError(409, 'CONCURRENT_SIGNUP_CONFLICT', 'Listener account setup collided with a concurrent request. Please retry.');
+      }
       throw err;
     } finally {
       client.release();
@@ -518,6 +542,10 @@ export function createTalkNowService({ pool, kv, otpDelivery = null, config = en
         const insDev = await client.query(
           `INSERT INTO seeker_devices (device_fingerprint_sha256, current_alias, preferred_lang, gender_pref)
            VALUES ($1, $2, $3, $4)
+           ON CONFLICT (device_fingerprint_sha256) DO UPDATE SET
+             current_alias = EXCLUDED.current_alias,
+             preferred_lang = EXCLUDED.preferred_lang,
+             gender_pref = COALESCE(EXCLUDED.gender_pref, seeker_devices.gender_pref)
            RETURNING id, current_alias, last_free_session_at`,
           [fingerprint, alias, lang, genderPref],
         );
@@ -547,7 +575,19 @@ export function createTalkNowService({ pool, kv, otpDelivery = null, config = en
         );
       }
 
-      // Validate optional captured payment order for paid "Talk Anonymously" pass
+      // Reuse an existing open queued/in_session case for this device instead of duplicating
+      const openCaseRes = await client.query(
+        `SELECT id, seeker_alias, status, active_session_id, created_at
+         FROM support_cases
+         WHERE seeker_device_id = $1 AND status IN ('queued', 'in_session')
+         ORDER BY created_at DESC
+         LIMIT 1`,
+        [dev.id],
+      );
+
+      let caseRow = openCaseRes.rows[0] || null;
+
+      // Validate optional captured payment order for paid "Talk Anonymously" pass (strictly single-use)
       let paidPlan = null;
       if (paymentOrderId) {
         const payRes = await client.query(
@@ -569,6 +609,14 @@ export function createTalkNowService({ pool, kv, otpDelivery = null, config = en
         if (po.purpose !== 'talk_anonymously' || po.status !== 'captured') {
           throw httpError(402, 'PAYMENT_REQUIRED', 'Complete Talk Anonymously payment before starting this paid session.');
         }
+        // Prevent single-pass reuse across multiple completed/closed cases
+        if (po.support_case_id && (!caseRow || po.support_case_id !== caseRow.id)) {
+          throw httpError(
+            409,
+            'PAYMENT_ORDER_ALREADY_USED',
+            'This Talk Anonymously pass has already been redeemed for a session.',
+          );
+        }
         paidPlan = getTalkAnonymouslyPlan(po.plan_code) || {
           id: po.plan_code || 'talk_anon_30m',
           durationMin: 30,
@@ -576,18 +624,6 @@ export function createTalkNowService({ pool, kv, otpDelivery = null, config = en
           hardCloseAtSec: 1800,
         };
       }
-
-      // Reuse an existing open queued/in_session case for this device instead of duplicating
-      const openCaseRes = await client.query(
-        `SELECT id, seeker_alias, status, active_session_id, created_at
-         FROM support_cases
-         WHERE seeker_device_id = $1 AND status IN ('queued', 'in_session')
-         ORDER BY created_at DESC
-         LIMIT 1`,
-        [dev.id],
-      );
-
-      let caseRow = openCaseRes.rows[0] || null;
 
       if (!caseRow) {
         if (!paidPlan && freeWindowSec > 0 && dev.last_free_session_at) {
@@ -729,33 +765,75 @@ export function createTalkNowService({ pool, kv, otpDelivery = null, config = en
       throw httpError(400, 'VALIDATION_ERROR', 'unsafe_self must be yes, no, or skip.');
     }
 
-    const exists = await pool.query('SELECT id FROM support_cases WHERE id = $1', [caseId]);
-    if (exists.rowCount === 0) {
-      throw httpError(404, 'CASE_NOT_FOUND', 'Case not found.');
-    }
-
-    if (unsafeSelf === 'yes') {
-      await pool.query(
-        `UPDATE support_cases
-         SET risk_level = 'high', triage_unsafe_self = 'yes', status = 'sos_routed'
-         WHERE id = $1`,
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const exists = await client.query(
+        `SELECT id, seeker_alias, lang, risk_level, status, active_session_id, created_at
+         FROM support_cases
+         WHERE id = $1
+         FOR UPDATE`,
         [caseId],
       );
-      return {
-        action: 'sos',
-        helplines: SOS_HELPLINES,
-        auto_page: true,
-      };
-    }
+      if (exists.rowCount === 0) {
+        throw httpError(404, 'CASE_NOT_FOUND', 'Case not found.');
+      }
+      const existingCase = exists.rows[0];
+      if (['closed', 'post_help'].includes(existingCase.status)) {
+        throw httpError(409, 'CASE_CLOSED', 'This Talk Now case has already ended.');
+      }
 
-    await pool.query(
-      `UPDATE support_cases
-       SET triage_unsafe_self = $2,
-           risk_level = CASE WHEN $2 = 'no' THEN 'low' ELSE risk_level END
-       WHERE id = $1`,
-      [caseId, unsafeSelf],
-    );
-    return { action: 'queue' };
+      // Never downgrade an already SOS-routed case back to low risk
+      if (existingCase.status === 'sos_routed') {
+        await client.query('COMMIT');
+        return {
+          action: 'sos',
+          helplines: SOS_HELPLINES,
+          auto_page: true,
+        };
+      }
+
+      if (unsafeSelf === 'yes') {
+        await client.query(
+          `UPDATE support_cases
+           SET risk_level = 'high', triage_unsafe_self = 'yes', status = 'sos_routed'
+           WHERE id = $1`,
+          [caseId],
+        );
+        // Atomically close any active talk_session if SOS escalation occurred mid-session
+        if (existingCase.active_session_id) {
+          await client.query(
+            `UPDATE talk_sessions
+             SET ended_at = COALESCE(ended_at, now()),
+                 duration_sec = COALESCE(duration_sec, GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (now() - started_at)))::int)),
+                 seeker_helped_vote = COALESCE($2, seeker_helped_vote)
+             WHERE id = $1`,
+            [existingCase.active_session_id, null],
+          );
+        }
+        await client.query('COMMIT');
+        return {
+          action: 'sos',
+          helplines: SOS_HELPLINES,
+          auto_page: true,
+        };
+      }
+
+      await client.query(
+        `UPDATE support_cases
+         SET triage_unsafe_self = $2,
+             risk_level = CASE WHEN $2 = 'no' THEN 'low' ELSE risk_level END
+         WHERE id = $1`,
+        [caseId, unsafeSelf],
+      );
+      await client.query('COMMIT');
+      return { action: 'queue' };
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw err;
+    } finally {
+      client.release();
+    }
   }
 
   // --------------------------------------------------------------------------
@@ -769,6 +847,19 @@ export function createTalkNowService({ pool, kv, otpDelivery = null, config = en
     const mode = ['available', 'paused', 'full'].includes(rawMode) ? rawMode : 'available';
 
     if (responder.role === 'listener') {
+      const checkRes = await pool.query(
+        `SELECT a.id, a.email, a.phone_e164, a.status,
+                l.display_alias, l.availability_mode, l.is_approved
+         FROM accounts a
+         JOIN listener_profiles l ON l.account_id = a.id
+         WHERE a.id = $1 AND a.primary_role = 'listener'
+         LIMIT 1`,
+        [responder.accountId],
+      );
+      const lr = checkRes.rows[0];
+      if (!lr || lr.status !== 'active' || !lr.is_approved) {
+        throw httpError(403, 'LISTENER_NOT_APPROVED', 'Listener account is inactive or unapproved.');
+      }
       await pool.query(
         `UPDATE listener_profiles
          SET availability_mode = $2, updated_at = now()
@@ -851,6 +942,42 @@ export function createTalkNowService({ pool, kv, otpDelivery = null, config = en
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
+      if (responder.role === 'listener') {
+        const listenerCheck = await client.query(
+          `SELECT a.id, a.email, a.phone_e164, a.status,
+                  l.display_alias, l.availability_mode, l.is_approved
+           FROM accounts a
+           JOIN listener_profiles l ON l.account_id = a.id
+           WHERE a.id = $1 AND a.primary_role = 'listener'
+           LIMIT 1`,
+          [responder.accountId],
+        );
+        const lr = listenerCheck.rows[0];
+        if (!lr || lr.status !== 'active' || !lr.is_approved) {
+          throw httpError(
+            403,
+            'LISTENER_NOT_APPROVED',
+            'Only active, supervisor-approved listeners may accept live Talk Now sessions.',
+          );
+        }
+      } else if (responder.role === 'practitioner') {
+        const pracCheck = await client.query(
+          `SELECT a.status, p.verification_stage
+           FROM accounts a
+           JOIN practitioner_profiles p ON p.account_id = a.id
+           WHERE a.id = $1 AND a.primary_role = 'practitioner'
+           LIMIT 1`,
+          [responder.accountId],
+        );
+        const pr = pracCheck.rows[0];
+        if (!pr || pr.status !== 'active' || pr.verification_stage !== 'verified') {
+          throw httpError(
+            403,
+            'VERIFICATION_REQUIRED',
+            'Only verified, active practitioners may accept live Talk Now sessions.',
+          );
+        }
+      }
       const caseRes = await client.query(
         `SELECT id, seeker_alias, lang, risk_level, status, payment_order_id
          FROM support_cases
@@ -939,20 +1066,29 @@ export function createTalkNowService({ pool, kv, otpDelivery = null, config = en
       `SELECT id, sender_type, ciphertext_b64, iv_b64, auth_tag_b64, created_at, expires_at
        FROM session_messages
        WHERE session_id = $1 AND expires_at > now()
-       ORDER BY created_at ASC`,
+       ORDER BY created_at ASC
+       LIMIT 200`,
       [sessionId],
     );
 
     return {
       session_id: sessionId,
       ended: Boolean(sess.ended_at),
-      messages: msgRes.rows.map((m) => ({
-        id: m.id,
-        sender: m.sender_type === 'responder' ? 'listener' : m.sender_type,
-        body: decryptChatBody(m, config),
-        created_at: m.created_at,
-        expires_at: m.expires_at,
-      })),
+      messages: msgRes.rows.map((m) => {
+        let bodyText = '[Message unavailable]';
+        try {
+          bodyText = decryptChatBody(m, config);
+        } catch {
+          // Corrupted or key-mismatched single row must not crash the entire session poll
+        }
+        return {
+          id: m.id,
+          sender: m.sender_type === 'responder' ? 'listener' : m.sender_type,
+          body: bodyText,
+          created_at: m.created_at,
+          expires_at: m.expires_at,
+        };
+      }),
     };
   }
 
@@ -1019,30 +1155,40 @@ export function createTalkNowService({ pool, kv, otpDelivery = null, config = en
       const sess = sessRes.rows[0];
       assertSessionAccess(sess, actor, { allowAdmin: true });
 
+      const alreadyEnded = Boolean(sess.ended_at);
+      // Only the seeker may record or update their helped satisfaction vote (responders cannot forge ratings)
+      const effectiveHelpedVote = actor?.type === 'talk_seeker' ? helpedVote : null;
+
       const upd = await client.query(
         `UPDATE talk_sessions
          SET ended_at = COALESCE(ended_at, now()),
              duration_sec = COALESCE(duration_sec, GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (now() - started_at)))::int)),
              seeker_helped_vote = COALESCE($2, seeker_helped_vote)
          WHERE id = $1
-         RETURNING duration_sec, seeker_helped_vote`,
-        [sessionId, helpedVote],
+         RETURNING duration_sec, seeker_helped_vote, session_kind`,
+        [sessionId, effectiveHelpedVote],
       );
 
-      const caseUpd = await client.query(
-        `UPDATE support_cases
-         SET status = 'post_help'
-         WHERE id = $1
-         RETURNING seeker_device_id`,
-        [sess.case_id],
-      );
-
-      const deviceId = caseUpd.rows[0]?.seeker_device_id || null;
-      if (deviceId) {
-        await client.query(
-          `UPDATE seeker_devices SET last_free_session_at = now() WHERE id = $1`,
-          [deviceId],
+      // Only transition case state & record free-session cooldown on the first end transition (idempotent replays
+      // must never resurrect closed cases or extend the seeker's 24h cooldown window).
+      if (!alreadyEnded) {
+        const caseUpd = await client.query(
+          `UPDATE support_cases
+           SET status = 'post_help'
+           WHERE id = $1 AND status IN ('queued', 'in_session', 'stuck')
+           RETURNING seeker_device_id`,
+          [sess.case_id],
         );
+
+        // Only record 24h free cooldown for free sessions; never penalize paid Talk Anonymously passes
+        const deviceId = caseUpd.rows[0]?.seeker_device_id || null;
+        const endedKind = upd.rows[0]?.session_kind;
+        if (deviceId && endedKind !== 'talk_anonymously_paid') {
+          await client.query(
+            `UPDATE seeker_devices SET last_free_session_at = now() WHERE id = $1`,
+            [deviceId],
+          );
+        }
       }
 
       await client.query('COMMIT');

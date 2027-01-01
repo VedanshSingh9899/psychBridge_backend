@@ -40,6 +40,73 @@ async function wrapUnrecoverableIfNeeded(err) {
 }
 
 /**
+ * Bounded, idempotent retention purge for ephemeral records:
+ *   1. 48-hour auto-burn of expired Talk Now encrypted chat messages (`session_messages`)
+ *   2. Cleanup of expired/revoked `auth_sessions` older than `retentionDays` (default 30d)
+ *   3. Cleanup of expired `otp_verifications` older than `retentionDays` (default 30d)
+ * Runs inside the existing periodic `lifecycle-sweep` with zero extra workers or timers.
+ */
+export async function purgeExpiredEphemeralRecords(
+  pool,
+  { batchLimit = 500, retentionDays = 30, nowDate = new Date() } = {},
+) {
+  if (!pool || typeof pool.query !== 'function') {
+    return { burnedMessages: 0, prunedAuthSessions: 0, prunedOtpRecords: 0 };
+  }
+  const limit = Math.max(1, Math.min(2000, Number(batchLimit) || 500));
+  const nowIso = nowDate.toISOString();
+  const cutoffIso = new Date(nowDate.getTime() - Math.max(1, Number(retentionDays) || 30) * 86400 * 1000).toISOString();
+
+  let burnedMessages = 0;
+  let prunedAuthSessions = 0;
+  let prunedOtpRecords = 0;
+
+  try {
+    const msgDel = await pool.query(
+      `DELETE FROM session_messages
+       WHERE id IN (
+         SELECT id FROM session_messages WHERE expires_at <= $1::timestamptz LIMIT $2
+       )`,
+      [nowIso, limit],
+    );
+    burnedMessages = Number(msgDel.rowCount || 0);
+  } catch (err) {
+    logger.warn(`[booking-video-worker] ephemeral session_messages burn skipped: ${err.message}`);
+  }
+
+  try {
+    const sessDel = await pool.query(
+      `DELETE FROM auth_sessions
+       WHERE id IN (
+         SELECT id FROM auth_sessions
+         WHERE expires_at <= $1::timestamptz
+            OR (revoked_at IS NOT NULL AND revoked_at <= $1::timestamptz)
+         LIMIT $2
+       )`,
+      [cutoffIso, limit],
+    );
+    prunedAuthSessions = Number(sessDel.rowCount || 0);
+  } catch (err) {
+    logger.warn(`[booking-video-worker] auth_sessions retention prune skipped: ${err.message}`);
+  }
+
+  try {
+    const otpDel = await pool.query(
+      `DELETE FROM otp_verifications
+       WHERE id IN (
+         SELECT id FROM otp_verifications WHERE expires_at <= $1::timestamptz LIMIT $2
+       )`,
+      [cutoffIso, limit],
+    );
+    prunedOtpRecords = Number(otpDel.rowCount || 0);
+  } catch (err) {
+    logger.warn(`[booking-video-worker] otp_verifications retention prune skipped: ${err.message}`);
+  }
+
+  return { burnedMessages, prunedAuthSessions, prunedOtpRecords };
+}
+
+/**
  * Pure, dependency-injectable job processor for booking & video lifecycle jobs.
  * Safe to invoke directly in tests or inside BullMQ's worker callback.
  */
@@ -134,18 +201,27 @@ export async function processBookingVideoJob(job, deps = {}) {
           limit: data.limit || 50,
           actorRole: 'worker',
         });
+        const nowDate = typeof deps.nowFn === 'function' ? deps.nowFn() : new Date();
+        const ephemeralPurge = await purgeExpiredEphemeralRecords(pool, {
+          batchLimit: data.purgeLimit || 500,
+          nowDate,
+        });
 
         const summary = {
           expiredBookings,
           reminders,
           expiredSessions,
           cleanedSessions,
+          ephemeralPurge,
         };
         if (
           expiredBookings.expiredCount > 0 ||
           reminders.sentCount > 0 ||
           expiredSessions.expiredCount > 0 ||
-          cleanedSessions.cleanedCount > 0
+          cleanedSessions.cleanedCount > 0 ||
+          ephemeralPurge.burnedMessages > 0 ||
+          ephemeralPurge.prunedAuthSessions > 0 ||
+          ephemeralPurge.prunedOtpRecords > 0
         ) {
           logger.info(`[booking-video-worker] lifecycle-sweep recovered work: ${JSON.stringify(summary)}`);
         }

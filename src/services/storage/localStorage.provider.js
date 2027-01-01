@@ -12,6 +12,7 @@
 // Only the relative POSIX `objectKey` ("vault/<folder>/<file>") is saved in PostgreSQL,
 // so migrating the vault to another drive or cloud bucket requires zero row rewrites.
 
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import fsPromises from 'node:fs/promises';
 import path from 'node:path';
@@ -28,24 +29,28 @@ export function createLocalStorageProvider({ rootDir, bucketName = 'local-kyc-va
   }
 
   /**
-   * Moves (or copies across drives, then unlinks) a validated file into the
-   * practitioner's private named folder under `<rootDir>/vault/`.
+   * Moves (or copies when `preserveSource` is true so callers can defer unlink until DB commit)
+   * a validated file into the practitioner's private named folder under `<rootDir>/vault/`.
    */
-  async function putFromLocalFile({ sourcePath, folderName, fileName, manifestEntry }) {
+  async function putFromLocalFile({ sourcePath, folderName, fileName, manifestEntry, preserveSource = false }) {
     await ensureBaseDirs();
     const targetFolder = safeJoin(vaultDir, folderName);
     await fsPromises.mkdir(targetFolder, { recursive: true });
 
     const targetPath = safeJoin(targetFolder, fileName);
-    try {
-      await fsPromises.rename(sourcePath, targetPath);
-    } catch (err) {
-      // Handle cross-device rename (EXDEV on Windows/Docker bind mounts)
-      if (err.code === 'EXDEV') {
-        await fsPromises.copyFile(sourcePath, targetPath);
-        await fsPromises.unlink(sourcePath);
-      } else {
-        throw err;
+    if (preserveSource) {
+      await fsPromises.copyFile(sourcePath, targetPath);
+    } else {
+      try {
+        await fsPromises.rename(sourcePath, targetPath);
+      } catch (err) {
+        // Handle cross-device rename (EXDEV on Windows/Docker bind mounts)
+        if (err.code === 'EXDEV') {
+          await fsPromises.copyFile(sourcePath, targetPath);
+          await fsPromises.unlink(sourcePath);
+        } else {
+          throw err;
+        }
       }
     }
 
@@ -72,7 +77,14 @@ export function createLocalStorageProvider({ rootDir, bucketName = 'local-kyc-va
         sha256: manifestEntry.sha256,
         storedAt: new Date().toISOString(),
       };
-      await fsPromises.writeFile(manifestPath, JSON.stringify(manifest, null, 2), 'utf8');
+      const tmpManifestPath = safeJoin(targetFolder, `_manifest.${crypto.randomBytes(4).toString('hex')}.tmp`);
+      await fsPromises.writeFile(tmpManifestPath, JSON.stringify(manifest, null, 2), 'utf8');
+      try {
+        await fsPromises.rename(tmpManifestPath, manifestPath);
+      } catch (renameErr) {
+        await fsPromises.unlink(tmpManifestPath).catch(() => {});
+        throw renameErr;
+      }
     }
 
     return {
@@ -114,7 +126,15 @@ export function createLocalStorageProvider({ rootDir, bucketName = 'local-kyc-va
 
   async function getReadStream(objectKey) {
     const abs = safeJoin(baseDir, objectKey);
-    const stat = await fsPromises.stat(abs);
+    let stat;
+    try {
+      stat = await fsPromises.stat(abs);
+    } catch (err) {
+      if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') {
+        throw Object.assign(new Error('Stored document not found'), { statusCode: 404, code: 'FILE_NOT_FOUND' });
+      }
+      throw err;
+    }
     if (!stat.isFile()) {
       throw Object.assign(new Error('Stored document not found'), { statusCode: 404, code: 'FILE_NOT_FOUND' });
     }

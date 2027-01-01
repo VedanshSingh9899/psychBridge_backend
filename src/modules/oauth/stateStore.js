@@ -96,14 +96,20 @@ export async function consumeAndVerifyOAuthState({
     } catch (err) {
       if (/unknown command/i.test(String(err?.message || ''))) {
         rawStored = await kv.get(key);
-        await kv.del(key);
+        if (rawStored) {
+          const deleted = await kv.del(key);
+          if (deleted === 0) rawStored = null;
+        }
       } else {
         throw err;
       }
     }
   } else {
     rawStored = await kv.get(key);
-    await kv.del(key);
+    if (rawStored) {
+      const deleted = await kv.del(key);
+      if (deleted === 0) rawStored = null;
+    }
   }
 
   if (!rawStored) {

@@ -118,7 +118,8 @@ export function createOAuthHandlers(deps = {}) {
         }
 
         const targetBase = result.returnOrigin || frontendBaseUrl(config);
-        const target = `${targetBase}${result.nextPath}?auth=${encodeURIComponent(providerName)}_success`;
+        const sep = result.nextPath.includes('?') ? '&' : '?';
+        const target = `${targetBase}${result.nextPath}${sep}auth=${encodeURIComponent(providerName)}_success`;
         return res.redirect(302, target);
       } catch (err) {
         clearOAuthStateCookie(res, config);

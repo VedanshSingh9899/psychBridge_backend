@@ -196,3 +196,27 @@ export async function revokeJti(kv, jti, expUnixSec) {
   const remaining = expUnixSec ? Math.max(1, Math.ceil(expUnixSec - Date.now() / 1000)) : 900;
   await kv.set(denyKey(jti), '1', { EX: remaining });
 }
+
+/**
+ * Best-effort immediate revocation of access token JTIs returned by PostgreSQL
+ * `UPDATE auth_sessions ... RETURNING access_jti`. Prevents revoked/suspended/
+ * compromised access tokens from remaining valid until their JWT `exp`.
+ */
+export async function revokeSessionJtis(kv, rows = [], config = env) {
+  if (!kv || kv.isOpen === false || !Array.isArray(rows) || rows.length === 0) return 0;
+  const ttlSec = Math.max(60, Math.ceil(parseExpiryMs(config?.JWT_EXPIRES_IN || '15m', 15 * 60 * 1000) / 1000));
+  const seen = new Set();
+  let count = 0;
+  for (const row of rows) {
+    const jti = typeof row === 'string' ? row : row?.access_jti;
+    if (!jti || seen.has(jti)) continue;
+    seen.add(jti);
+    try {
+      await kv.set(denyKey(jti), '1', { EX: ttlSec });
+      count += 1;
+    } catch {
+      // Best-effort: DB revocation is already committed; avoid masking caller errors.
+    }
+  }
+  return count;
+}

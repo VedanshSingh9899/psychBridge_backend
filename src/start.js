@@ -19,6 +19,7 @@ const ROOT_DIR = path.resolve(import.meta.dirname, '..');
 let embeddedRedisChild = null;
 let embeddedPgStarted = false;
 const inProcessWorkers = new Map();
+const inProcessWorkerStarts = new Map();
 let shuttingDown = false;
 
 function shouldStartEmbeddedServices() {
@@ -110,23 +111,44 @@ function ensureStorageDirectories() {
 
 async function startInProcessWorker(def) {
   if (shuttingDown || inProcessWorkers.has(def.name)) return;
-  try {
-    const { getWorkerConnectionOptions } = await import('./worker/bullmqConnection.js');
-    if (shuttingDown || inProcessWorkers.has(def.name)) return;
-    const instance = def.create();
-    await instance.start(getWorkerConnectionOptions(env));
-    inProcessWorkers.set(def.name, instance);
-    health.setWorkerStatus(def.name, WORKER_STATUS.READY);
-    logger.info(`[launcher] in-process ${def.name} ready`);
-  } catch (err) {
-    logger.warn(`[launcher] in-process ${def.name} start deferred: ${err.message}`);
-    health.setWorkerStatus(def.name, WORKER_STATUS.UNAVAILABLE, err.message);
+  if (inProcessWorkerStarts.has(def.name)) {
+    return inProcessWorkerStarts.get(def.name);
   }
+  const startPromise = (async () => {
+    try {
+      const { getWorkerConnectionOptions } = await import('./worker/bullmqConnection.js');
+      if (shuttingDown || inProcessWorkers.has(def.name)) return;
+      const instance = def.create();
+      await instance.start(getWorkerConnectionOptions(env));
+      if (shuttingDown) {
+        await instance.stop().catch(() => {});
+        return;
+      }
+      inProcessWorkers.set(def.name, instance);
+      health.setWorkerStatus(def.name, WORKER_STATUS.READY);
+      logger.info(`[launcher] in-process ${def.name} ready`);
+    } catch (err) {
+      logger.warn(`[launcher] in-process ${def.name} start deferred: ${err.message}`);
+      health.setWorkerStatus(def.name, WORKER_STATUS.UNAVAILABLE, err.message);
+    } finally {
+      inProcessWorkerStarts.delete(def.name);
+    }
+  })();
+  inProcessWorkerStarts.set(def.name, startPromise);
+  return startPromise;
+}
+
+function shouldRunInProcessKycWorker() {
+  if (env.KYC_WORKER_MODE !== 'queue') return false;
+  // Remote object storage (R2/S3) uploads run inline in the API process that holds the staged temp file,
+  // so booting an idle in-process kyc-document-worker wastes a blocking Redis connection & RAM on Free Tier.
+  const storageMode = String(env.STORAGE_PROVIDER || env.KYC_STORAGE_PROVIDER || '').trim().toLowerCase();
+  return !['r2', 's3', 'cloudflare_r2'].includes(storageMode);
 }
 
 async function startInProcessWorkers() {
   if (shuttingDown) return;
-  if (env.KYC_WORKER_MODE === 'queue' && !inProcessWorkers.has('kyc-document-worker')) {
+  if (shouldRunInProcessKycWorker() && !inProcessWorkers.has('kyc-document-worker')) {
     const { kycDocumentWorkerDef } = await import('./worker/workers/kycDocument.worker.js');
     await startInProcessWorker(kycDocumentWorkerDef);
   }
@@ -137,7 +159,7 @@ async function startInProcessWorkers() {
 }
 
 function attachInProcessWorkersWhenRedisReady() {
-  const needsKycWorker = env.KYC_WORKER_MODE === 'queue';
+  const needsKycWorker = shouldRunInProcessKycWorker();
   const needsBookingWorker = Boolean(env.BOOKING_WORKER_ENABLED);
   if (!needsKycWorker && !needsBookingWorker) {
     return;

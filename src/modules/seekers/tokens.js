@@ -57,11 +57,13 @@ function oauthStateCookieBase(config = env) {
   const rawSameSite = String(config.COOKIE_SAMESITE || 'strict').toLowerCase();
   const sameSite = rawSameSite === 'none' ? 'none' : 'lax';
   const isSecure = sameSite === 'none' || Boolean(config.COOKIE_SECURE) || config.NODE_ENV === 'production';
+  const domain = String(config.COOKIE_DOMAIN || '').trim();
   return {
     httpOnly: true,
     secure: isSecure,
     sameSite,
     path: '/',
+    ...(domain ? { domain } : {}),
   };
 }
 

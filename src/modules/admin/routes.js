@@ -48,11 +48,13 @@ function cookieBase(config = env) {
   const rawSameSite = String(config.COOKIE_SAMESITE || 'strict').toLowerCase();
   const sameSite = ['strict', 'lax', 'none'].includes(rawSameSite) ? rawSameSite : 'strict';
   const isSecure = sameSite === 'none' || Boolean(config.COOKIE_SECURE) || config.NODE_ENV === 'production';
+  const domain = String(config.COOKIE_DOMAIN || '').trim();
   return {
     httpOnly: true,
     secure: isSecure,
     sameSite,
     path: '/',
+    ...(domain ? { domain } : {}),
   };
 }
 
@@ -66,6 +68,7 @@ function setAdminCookies(res, { accessToken, refreshToken }, config = env) {
     secure: base.secure,
     sameSite: base.sameSite,
     path: '/',
+    ...(base.domain ? { domain: base.domain } : {}),
     maxAge: 7 * 24 * 60 * 60 * 1000,
   });
   return csrf;
@@ -75,7 +78,13 @@ function clearAdminCookies(res, config = env) {
   const base = cookieBase(config);
   res.clearCookie(ADMIN_COOKIES.ACCESS, base);
   res.clearCookie(ADMIN_COOKIES.REFRESH, base);
-  res.clearCookie(ADMIN_COOKIES.CSRF, { httpOnly: false, secure: base.secure, sameSite: base.sameSite, path: '/' });
+  res.clearCookie(ADMIN_COOKIES.CSRF, {
+    httpOnly: false,
+    secure: base.secure,
+    sameSite: base.sameSite,
+    path: '/',
+    ...(base.domain ? { domain: base.domain } : {}),
+  });
 }
 
 function createRequireAdmin({ kv, config }) {
@@ -240,6 +249,7 @@ export function createAdminRouter(deps = {}) {
           secure: base.secure,
           sameSite: base.sameSite,
           path: '/',
+          ...(base.domain ? { domain: base.domain } : {}),
           maxAge: 7 * 24 * 60 * 60 * 1000,
         });
       }
@@ -296,7 +306,7 @@ export function createAdminRouter(deps = {}) {
     '/documents/:docId/download',
     requireAdmin,
     requireClinicalOrSuper,
-    asyncHandler(async (req, res) => {
+    asyncHandler(async (req, res, next) => {
       const { stream, sizeBytes, mimeType, downloadFilename } = await service.downloadDocument(
         req.actor,
         req.params.docId,
@@ -308,6 +318,13 @@ export function createAdminRouter(deps = {}) {
       res.setHeader('Content-Disposition', `${disposition}; filename="${downloadFilename.replace(/"/g, '')}"`);
       res.setHeader('X-Content-Type-Options', 'nosniff');
       res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+      stream.on('error', (err) => {
+        if (!res.headersSent) next(err);
+        else res.destroy(err);
+      });
+      res.on('close', () => {
+        if (!res.writableEnded && typeof stream.destroy === 'function') stream.destroy();
+      });
       stream.pipe(res);
     }),
   );

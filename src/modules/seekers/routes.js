@@ -308,6 +308,9 @@ export function createSeekersRouter(deps = {}) {
           res.destroy(err);
         }
       });
+      res.on('close', () => {
+        if (!res.writableEnded && typeof stream.destroy === 'function') stream.destroy();
+      });
       stream.pipe(res);
     }),
   );

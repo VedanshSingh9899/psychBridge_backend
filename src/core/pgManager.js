@@ -62,6 +62,8 @@ function createPool() {
     max: Number(env.PG_POOL_MAX) || 10,
     idleTimeoutMillis: Number(env.PG_IDLE_TIMEOUT_MS) || 30000,
     connectionTimeoutMillis: Number(env.PG_CONN_TIMEOUT_MS) || 10000,
+    query_timeout: Number(env.PG_QUERY_TIMEOUT_MS) || 15000,
+    statement_timeout: Number(env.PG_STATEMENT_TIMEOUT_MS) || 15000,
     ...(sslConfig ? { ssl: sslConfig } : {}),
   };
 

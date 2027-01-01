@@ -5,6 +5,7 @@
 import crypto from 'node:crypto';
 import env from '../../config/env.js';
 import logger from '../../utils/logger.js';
+import { sanitizeUrlForLog } from '../../utils/logSanitizer.js';
 import { COOKIES as PRO_COOKIES, isJtiRevoked, parseCookies, verifyScopedJwt } from '../professionals/tokens.js';
 import { httpError } from '../professionals/validators.js';
 import { SEEKER_COOKIES, SEEKER_JWT_SCOPE } from '../seekers/tokens.js';
@@ -114,13 +115,15 @@ export function createRequireSeekerOrPractitioner({ kv, config = env }) {
 
     const candidates = [];
     if (scheme === 'Bearer' && bearer) {
+      // When an explicit Bearer header is supplied, never silently fall back to ambient cookies
       candidates.push({ token: bearer, source: 'bearer' });
-    }
-    if (cookies[SEEKER_COOKIES.ACCESS]) {
-      candidates.push({ token: cookies[SEEKER_COOKIES.ACCESS], source: 'cookie' });
-    }
-    if (cookies[PRO_COOKIES.ACCESS]) {
-      candidates.push({ token: cookies[PRO_COOKIES.ACCESS], source: 'cookie' });
+    } else {
+      if (cookies[SEEKER_COOKIES.ACCESS]) {
+        candidates.push({ token: cookies[SEEKER_COOKIES.ACCESS], source: 'cookie' });
+      }
+      if (cookies[PRO_COOKIES.ACCESS]) {
+        candidates.push({ token: cookies[PRO_COOKIES.ACCESS], source: 'cookie' });
+      }
     }
 
     let lastAuthErr = null;
@@ -192,7 +195,7 @@ export function createModuleErrorHandler(config = env, tag = 'module') {
     const isServerErr = status >= 500;
     if (isServerErr) {
       logger.error(
-        `[${tag}] ${req.method} ${req.originalUrl} -> ${status} (${normalized?.code || 'INTERNAL_ERROR'}): ${normalized?.message}`,
+        `[${tag}] ${req.method} ${sanitizeUrlForLog(req.originalUrl)} -> ${status} (${normalized?.code || 'INTERNAL_ERROR'}): ${normalized?.message}`,
       );
     }
     return res.status(status).json({

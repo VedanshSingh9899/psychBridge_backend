@@ -21,6 +21,7 @@ import {
 import { createVideoProvider } from './providers/index.js';
 import {
   assertVideoSessionTransition,
+  canTransitionVideoSession,
   OPEN_VIDEO_SESSION_STATUSES,
   TERMINAL_VIDEO_SESSION_STATUSES,
   VIDEO_EVENT_TYPES,
@@ -458,6 +459,18 @@ export function createVideoService({
       await client.query('COMMIT');
     } catch (err) {
       await client.query('ROLLBACK').catch(() => {});
+      // Prevent orphaned remote provider rooms if DB COMMIT failed after createRoom succeeded
+      if (createdSession && createdSession.status === VIDEO_SESSION_STATUS.READY && createdSession.providerSessionId) {
+        await videoProvider
+          .endRoom({
+            providerSessionId: createdSession.providerSessionId,
+            roomId: createdSession.roomId,
+            reason: 'db_commit_failed_rollback',
+          })
+          .catch((cleanErr) => {
+            logger.warn(`[video] rollback endRoom cleanup failed for room=${createdSession.roomId}: ${cleanErr.message}`);
+          });
+      }
       throw mapDatabaseError(err, 'video:createSession');
     } finally {
       client.release();
@@ -504,7 +517,7 @@ export function createVideoService({
   }
 
   async function expireSessionRowInTx(client, row, { reason = 'session_window_expired', actorRole = 'system' } = {}) {
-    if (!OPEN_VIDEO_SESSION_STATUSES.has(row.status)) {
+    if (!canTransitionVideoSession(row.status, VIDEO_SESSION_STATUS.EXPIRED)) {
       return { expired: false, row };
     }
     const nowIso = nowFn().toISOString();
@@ -519,7 +532,7 @@ export function createVideoService({
            duration_sec = COALESCE(duration_sec, $3),
            end_reason = COALESCE(end_reason, $4)
        WHERE id = $1
-         AND status IN ('created', 'ready', 'active')
+         AND status IN ('created', 'ready', 'active', 'failed')
        RETURNING *`,
       [row.id, nowIso, durationSec ?? null, reason],
     );
@@ -925,6 +938,14 @@ export function createVideoService({
       }
       const participant = resolveParticipant(actor, row);
 
+      if (TERMINAL_VIDEO_SESSION_STATUSES.has(row.status)) {
+        throw httpError(
+          409,
+          'INVALID_VIDEO_SESSION_TRANSITION',
+          `Cannot record leave event for video session in terminal status "${row.status}".`,
+        );
+      }
+
       await recordEvent(client, {
         videoSessionId: row.id,
         bookingId: row.booking_id,
@@ -1099,6 +1120,9 @@ export function createVideoService({
     let updatedRow = null;
     let participant = null;
     let providerErr = null;
+    let lazilyExpiredRow = null;
+    let newlyProvisionedRoom = null;
+    let committed = false;
 
     try {
       await client.query('BEGIN');
@@ -1123,8 +1147,10 @@ export function createVideoService({
         );
       }
       if (new Date(row.expires_at).getTime() <= nowFn().getTime()) {
-        await expireSessionRowInTx(client, row, { reason: 'session_window_expired', actorRole: 'system' });
+        const expRes = await expireSessionRowInTx(client, row, { reason: 'session_window_expired', actorRole: 'system' });
+        if (expRes.expired) lazilyExpiredRow = expRes.row;
         await client.query('COMMIT');
+        committed = true;
         throw httpError(410, 'VIDEO_SESSION_EXPIRED', 'This video consultation session has expired.');
       }
 
@@ -1136,6 +1162,9 @@ export function createVideoService({
           scheduledEndAt: row.scheduled_end_at,
           expiresAt: row.expires_at,
         });
+        if (created?.providerSessionId) {
+          newlyProvisionedRoom = { providerSessionId: created.providerSessionId, roomId: row.room_id };
+        }
         assertVideoSessionTransition(row.status, VIDEO_SESSION_STATUS.READY);
         const upd = await client.query(
           `UPDATE video_sessions
@@ -1199,9 +1228,28 @@ export function createVideoService({
       }
 
       await client.query('COMMIT');
+      committed = true;
+      newlyProvisionedRoom = null;
     } catch (err) {
-      if (err?.statusCode === 410) throw err;
-      await client.query('ROLLBACK').catch(() => {});
+      if (!committed) {
+        await client.query('ROLLBACK').catch(() => {});
+      }
+      if (newlyProvisionedRoom) {
+        await videoProvider
+          .endRoom({
+            providerSessionId: newlyProvisionedRoom.providerSessionId,
+            roomId: newlyProvisionedRoom.roomId,
+            reason: 'db_commit_failed_rollback',
+          })
+          .catch((cleanErr) => {
+            logger.warn(
+              `[video] retry rollback endRoom cleanup failed for room=${newlyProvisionedRoom.roomId}: ${cleanErr.message}`,
+            );
+          });
+      }
+      if (lazilyExpiredRow) {
+        await scheduleCleanupBestEffort(formatSessionRow(lazilyExpiredRow));
+      }
       throw mapDatabaseError(err, 'video:retry');
     } finally {
       client.release();
@@ -1416,21 +1464,27 @@ export function createVideoService({
       );
 
       let expiredCount = 0;
+      let failedCount = 0;
       const expiredIds = [];
       for (const r of dueRes.rows) {
-        const res = await expireSession(r.id, { reason: 'session_window_expired', actorRole });
-        if (res.expired) {
-          expiredCount += 1;
-          expiredIds.push(r.id);
+        try {
+          const res = await expireSession(r.id, { reason: 'session_window_expired', actorRole });
+          if (res.expired) {
+            expiredCount += 1;
+            expiredIds.push(r.id);
+          }
+        } catch (itemErr) {
+          failedCount += 1;
+          logger.warn(`[video] sweep expireSession failed for session=${r.id}: ${itemErr.message}`);
         }
       }
-      return { scanned: dueRes.rowCount, expiredCount, expiredIds };
+      return { scanned: dueRes.rowCount, expiredCount, failedCount, expiredIds };
     } catch (err) {
       throw mapDatabaseError(err, 'video:expireStaleSessions');
     }
   }
 
-  async function cleanupSession(sessionId, { actorRole = 'worker' } = {}) {
+  async function cleanupSession(sessionId, { actorRole = 'worker', maxRetries = null } = {}) {
     if (!UUID_RE.test(String(sessionId || ''))) {
       return { cleaned: false, skipped: true, reason: 'invalid_id' };
     }
@@ -1451,6 +1505,18 @@ export function createVideoService({
     }
     if (!['ended', 'expired', 'cancelled', 'failed'].includes(row.status)) {
       return { cleaned: false, skipped: true, reason: `status_${row.status}_not_cleanable` };
+    }
+    // Never prematurely clean up a failed session whose join window has not expired yet (still retryable by participant)
+    if (
+      row.status === VIDEO_SESSION_STATUS.FAILED &&
+      row.expires_at &&
+      new Date(row.expires_at).getTime() > nowFn().getTime()
+    ) {
+      return { cleaned: false, skipped: true, reason: 'failed_still_retryable' };
+    }
+    // Cap sweep retry storms so a permanently failing remote room cannot overflow SMALLINT provider_retry_count
+    if (maxRetries !== null && Number(row.provider_retry_count || 0) >= Number(maxRetries)) {
+      return { cleaned: false, skipped: true, reason: 'max_cleanup_retries_reached' };
     }
 
     // Call provider cleanup OUTSIDE DB transaction; if provider fails, record error & rethrow for BullMQ retry!
@@ -1529,15 +1595,19 @@ export function createVideoService({
     }
   }
 
-  async function cleanupExpiredSessions({ limit = 50, actorRole = 'worker' } = {}) {
+  async function cleanupExpiredSessions({ limit = 50, actorRole = 'worker', maxRetries = null } = {}) {
+    const retryCap = Math.max(1, Number(maxRetries ?? config.VIDEO_CLEANUP_MAX_RETRIES ?? 10));
     try {
+      const nowIso = nowFn().toISOString();
       const dueRes = await pool.query(
         `SELECT id FROM video_sessions
          WHERE cleaned_up_at IS NULL
            AND status IN ('ended', 'expired', 'cancelled', 'failed')
+           AND provider_retry_count < $2
+           AND (status <> 'failed' OR expires_at <= $3::timestamptz)
          ORDER BY updated_at ASC
          LIMIT $1`,
-        [Math.max(1, Math.min(200, Number(limit) || 50))],
+        [Math.max(1, Math.min(200, Number(limit) || 50)), retryCap, nowIso],
       );
 
       let cleanedCount = 0;
@@ -1545,7 +1615,7 @@ export function createVideoService({
       const cleanedIds = [];
       for (const r of dueRes.rows) {
         try {
-          const res = await cleanupSession(r.id, { actorRole });
+          const res = await cleanupSession(r.id, { actorRole, maxRetries: retryCap });
           if (res.cleaned) {
             cleanedCount += 1;
             cleanedIds.push(r.id);

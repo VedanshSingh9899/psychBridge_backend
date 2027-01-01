@@ -14,7 +14,12 @@ import { resolveApiBaseUrl } from './config.js';
 let sharpPromise = null;
 async function getSharp() {
   if (!sharpPromise) {
-    sharpPromise = import('sharp').then((m) => m.default || m);
+    sharpPromise = import('sharp')
+      .then((m) => m.default || m)
+      .catch((err) => {
+        sharpPromise = null;
+        throw err;
+      });
   }
   return sharpPromise;
 }
@@ -99,6 +104,7 @@ async function readBoundedBuffer(res, maxBytes = MAX_AVATAR_BYTES) {
   if (rawLen !== null && rawLen !== undefined) {
     const declared = Number(rawLen);
     if (Number.isFinite(declared) && declared > maxBytes) {
+      await res.body?.cancel?.().catch(() => {});
       throw new Error(`Avatar response exceeds max allowed size (${maxBytes} bytes).`);
     }
   }
@@ -158,6 +164,7 @@ export async function fetchAndProcessGoogleAvatar(
 
     if (res.status >= 300 && res.status < 400) {
       const location = res.headers?.get?.('location');
+      await res.body?.cancel?.().catch(() => {});
       if (!location || hop === MAX_REDIRECT_HOPS) {
         throw new Error('Avatar redirect rejected.');
       }
@@ -178,6 +185,7 @@ export async function fetchAndProcessGoogleAvatar(
   }
 
   if (!res || !res.ok) {
+    await res?.body?.cancel?.().catch(() => {});
     throw new Error(`Google avatar fetch failed with status ${res?.status ?? 'unknown'}.`);
   }
 

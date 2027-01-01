@@ -1,6 +1,7 @@
 import transporter, { createEmailClient } from './transporter.js';
 import { otpTemplate } from './templetes/otp.templete.js';
 import env from '../../config/env.js';
+import { maskEmail } from '../../utils/crypto.js';
 import logger from '../../utils/logger.js';
 
 export function createMailerService(config = env, deps = {}) {
@@ -8,7 +9,8 @@ export function createMailerService(config = env, deps = {}) {
 
   async function sendOtpToEmail(email, otp, username) {
     const recipientName = String(username || String(email || '').split('@')[0] || 'User').trim();
-    logger.info(`Sending OTP email to: ${email}`);
+    const maskedTarget = maskEmail(email) || '•••';
+    logger.info(`Sending OTP email to: ${maskedTarget}`);
 
     if (!client.isConfigured()) {
       const isProd = (config.NODE_ENV || process.env.NODE_ENV) === 'production';
@@ -21,7 +23,7 @@ export function createMailerService(config = env, deps = {}) {
       }
       const echo = Boolean(config.OTP_DEV_ECHO) && !isProd;
       logger.warn(
-        `[mailer:dev_console] Email provider (${client.provider}) not configured; skipping live send for ${email}${echo ? ` (otp=${otp})` : ''}`,
+        `[mailer:dev_console] Email provider (${client.provider}) not configured; skipping live send for ${maskedTarget}${echo ? ` (otp=${otp})` : ''}`,
       );
       return {
         delivered: true,

@@ -9,6 +9,7 @@ import redisClient from './db/redis.js';
 import { SocketClient } from './core/socket/manager.js';
 import { MESSAGE_TYPES } from './core/socket/protocol.js';
 import logger from './utils/logger.js';
+import { sanitizeUrlForLog } from './utils/logSanitizer.js';
 import { createProfessionalsRouter } from './modules/professionals/routes.js';
 import { createAdminRouter } from './modules/admin/routes.js';
 import { ADMIN_COOKIES } from './modules/admin/service.js';
@@ -53,14 +54,16 @@ app.use((req, res, next) => {
   if (
     req.path === '/health' ||
     req.path === '/healthz' ||
+    req.path === '/readyz' ||
     req.path.endsWith('/health') ||
-    req.path.endsWith('/healthz')
+    req.path.endsWith('/healthz') ||
+    req.path.endsWith('/readyz')
   ) {
     return next();
   }
   const start = Date.now();
   res.on('finish', () => {
-    logger.info(`[REQ] ${req.method} ${req.originalUrl} ${res.statusCode} ${Date.now() - start}ms`);
+    logger.info(`[REQ] ${req.method} ${sanitizeUrlForLog(req.originalUrl)} ${res.statusCode} ${Date.now() - start}ms`);
   });
   next();
 });
@@ -227,14 +230,31 @@ async function requireDiagnosticsAuth(req, res, next) {
   });
 }
 
+function sendReadinessResponse(_req, res) {
+  const snap = health.snapshot();
+  const ready = snap.redis.status === 'CONNECTED' && snap.postgres.status === 'CONNECTED';
+  res.status(ready ? 200 : 503).json({
+    success: ready,
+    status: ready ? 'ready' : 'not_ready',
+    dependencies: {
+      redis: snap.redis.status,
+      postgres: snap.postgres.status,
+    },
+    timestamp: snap.timestamp,
+  });
+}
+
 app.get(`${API_PREFIX}/health`, sendHealthResponse);
 app.get(`/healthz`, sendHealthResponse);
 app.head(`/healthz`, (_req, res) => res.status(200).end());
+app.get(`/readyz`, sendReadinessResponse);
 app.get(`${API_PREFIX}/api/v1/healthz`, sendHealthResponse);
 app.head(`${API_PREFIX}/api/v1/healthz`, (_req, res) => res.status(200).end());
+app.get(`${API_PREFIX}/api/v1/readyz`, sendReadinessResponse);
 if (API_PREFIX) {
   app.get(`${API_PREFIX}/healthz`, sendHealthResponse);
   app.head(`${API_PREFIX}/healthz`, (_req, res) => res.status(200).end());
+  app.get(`${API_PREFIX}/readyz`, sendReadinessResponse);
 }
 
 // Detailed health for internal / worker (admin-gated in production)
@@ -279,11 +299,17 @@ app.use((err, req, res, _next) => {
         error: { code: 'INVALID_JSON', message: 'Request body contains invalid JSON.' },
       });
     }
+    if (err.type === 'entity.too.large') {
+      return res.status(413).json({
+        success: false,
+        error: { code: 'PAYLOAD_TOO_LARGE', message: 'Request body exceeds the maximum allowed size.' },
+      });
+    }
     const status = err.statusCode || err.status || 500;
     const isServerErr = status >= 500;
     if (isServerErr) {
       logger.error(
-        `[app] ${req.method} ${req.originalUrl} -> ${status} (${err.code || 'INTERNAL_ERROR'}): ${err.message}\n${err.stack || ''}`,
+        `[app] ${req.method} ${sanitizeUrlForLog(req.originalUrl)} -> ${status} (${err.code || 'INTERNAL_ERROR'}): ${err.message}\n${err.stack || ''}`,
       );
     }
     return res.status(status).json({
@@ -510,4 +536,4 @@ if (process.env.NODE_ENV !== 'test' && process.env.PSYCBRIDGE_MANUAL_START !== '
 }
 
 export default app;
-export { gracefulShutdown, initDependencies, handleWorkerMessage, startServer };
+export { gracefulShutdown, initDependencies, handleWorkerMessage, startServer, sanitizeUrlForLog };

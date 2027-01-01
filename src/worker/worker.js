@@ -2,6 +2,8 @@
 // Central worker manager — process entry for `npm run worker`.
 // Manages all individual workers, socket communication with app.js, health, and resilience.
 
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import env from '../config/env.js';
 import logger from '../utils/logger.js';
 import health, { WORKER_STATUS } from '../core/health.js';
@@ -16,7 +18,9 @@ import { kycDocumentWorkerDef } from './workers/kycDocument.worker.js';
 import { computeBackoff } from '../core/retry.js';
 
 const workerInstances = new Map(); // name -> instance
+const startingWorkers = new Set(); // name (in-flight start guard)
 const restartTrack = new Map(); // name -> { count, windowStart }
+const restartTimers = new Map(); // name -> Timeout
 let socketServer = null;
 let shuttingDown = false;
 
@@ -30,10 +34,16 @@ function registerAllWorkers() {
 
 async function startWorker(def, connection) {
   const name = def.name;
+  if (shuttingDown) return null;
   if (workerInstances.has(name)) {
     logger.warn(`[worker:manager] worker ${name} already running`);
     return workerInstances.get(name);
   }
+  if (startingWorkers.has(name)) {
+    logger.info(`[worker:manager] worker ${name} start already in progress, skipping duplicate`);
+    return null;
+  }
+  startingWorkers.add(name);
 
   health.setWorkerStatus(name, WORKER_STATUS.INITIALIZING);
 
@@ -49,6 +59,7 @@ async function startWorker(def, connection) {
     track.windowStart = now;
   }
   if (track.count >= env.WORKER_MAX_RESTARTS) {
+    startingWorkers.delete(name);
     const msg = `Restart limit exceeded (${track.count}/${env.WORKER_MAX_RESTARTS} in ${env.WORKER_RESTART_WINDOW_MS}ms)`;
     logger.error(`[worker:manager] ${name}: ${msg} - not restarting`);
     health.setWorkerStatus(name, WORKER_STATUS.ERROR, msg);
@@ -60,40 +71,38 @@ async function startWorker(def, connection) {
 
   try {
     const instance = def.create();
-    // Hook failure forwarding
+    // Hook failure forwarding (BaseWorker invokes onJobFailed & onWorkerError once per event)
     instance.onJobFailed = (job, err) => {
       logger.warn(`[worker:manager] ${name} job ${job?.id} failed: ${err.message}`);
       socketServer?.broadcast(MESSAGE_TYPES.TASK_FAILED, {
         worker: name,
         jobId: job?.id,
         error: err.message,
-        data: job?.data,
       });
     };
     instance.onWorkerError = (err) => {
       logger.error(`[worker:manager] ${name} error: ${err.message}`);
       socketServer?.broadcast(MESSAGE_TYPES.WORKER_ERROR, { worker: name, error: err.message });
-      // Attempt restart with backoff
+      // Attempt restart with deduplicated backoff
       scheduleWorkerRestart(def, err);
     };
 
     await instance.start(connection);
+    if (shuttingDown) {
+      await instance.stop().catch(() => {});
+      return null;
+    }
     workerInstances.set(name, instance);
+    // Cancel any stale scheduled restart timer so it never kills this freshly healthy worker
+    const pendingTimer = restartTimers.get(name);
+    if (pendingTimer) {
+      clearTimeout(pendingTimer);
+      restartTimers.delete(name);
+    }
     track.count = 0; // reset on successful start
     health.setWorkerStatus(name, WORKER_STATUS.READY);
 
-    // Also hook bullmq worker crash -> isolate
     if (instance.worker) {
-      instance.worker.on('error', (err) => {
-        logger.error(`[worker:manager] bullmq error for ${name}: ${err.message}`);
-      });
-      instance.worker.on('failed', (job, err) => {
-        socketServer?.broadcast(MESSAGE_TYPES.TASK_FAILED, {
-          worker: name,
-          jobId: job?.id,
-          error: err.message,
-        });
-      });
       instance.worker.on('completed', (job) => {
         socketServer?.broadcast(MESSAGE_TYPES.TASK_SUCCESS, {
           worker: name,
@@ -112,12 +121,29 @@ async function startWorker(def, connection) {
     socketServer?.broadcast(MESSAGE_TYPES.WORKER_ERROR, { worker: name, error: err.message });
     scheduleWorkerRestart(def, err);
     return null;
+  } finally {
+    startingWorkers.delete(name);
   }
 }
 
 function scheduleWorkerRestart(def, lastError) {
   const name = def.name;
-  const track = restartTrack.get(name) || { count: 0, windowStart: Date.now() };
+  if (shuttingDown) return;
+  if (!health.isRedisAvailable()) {
+    // Do NOT exhaust WORKER_MAX_RESTARTS while Redis itself is down; health.on('change')
+    // will cleanly restart all missing workers the moment Redis reconnects.
+    health.setWorkerStatus(name, WORKER_STATUS.UNAVAILABLE, 'Waiting for Redis recovery');
+    return;
+  }
+  if (restartTimers.has(name)) {
+    // Deduplicate concurrent error bursts so a brief Redis blip doesn't exhaust WORKER_MAX_RESTARTS
+    return;
+  }
+  const now = Date.now();
+  let track = restartTrack.get(name);
+  if (!track || now - track.windowStart > env.WORKER_RESTART_WINDOW_MS) {
+    track = { count: 0, windowStart: now };
+  }
   track.count++;
   restartTrack.set(name, track);
 
@@ -130,7 +156,8 @@ function scheduleWorkerRestart(def, lastError) {
   logger.warn(`[worker:manager] scheduling restart for ${name} in ${delay}ms (attempt ${track.count}/${env.WORKER_MAX_RESTARTS})`);
   health.setWorkerStatus(name, WORKER_STATUS.UNAVAILABLE, `Restarting in ${delay}ms: ${lastError?.message || ''}`);
 
-  setTimeout(async () => {
+  const timer = setTimeout(async () => {
+    restartTimers.delete(name);
     if (shuttingDown) return;
     // Clean up old instance if exists
     const old = workerInstances.get(name);
@@ -140,12 +167,14 @@ function scheduleWorkerRestart(def, lastError) {
     }
     const conn = getRedisClient();
     if (!conn || !health.isRedisAvailable()) {
-      logger.warn(`[worker:manager] redis not available, deferring restart for ${name}`);
-      scheduleWorkerRestart(def, new Error('redis unavailable'));
+      logger.warn(`[worker:manager] redis not available, deferring ${name} until Redis recovers`);
+      health.setWorkerStatus(name, WORKER_STATUS.UNAVAILABLE, 'Waiting for Redis recovery');
       return;
     }
     await startWorker(def, getWorkerConnectionOptions(env));
   }, delay);
+  if (timer.unref) timer.unref();
+  restartTimers.set(name, timer);
 }
 
 async function stopAllWorkers() {
@@ -219,8 +248,9 @@ async function start() {
   // Redis
   await initRedis().catch((e) => logger.warn(`[worker:manager] redis init deferred: ${e.message}`));
 
-  // Start socket server regardless of dependency state - allows app to connect and get health
-  socketServer = new SocketServer({ host: '0.0.0.0', port: env.WORKER_SOCKET_PORT });
+  // Start socket server on private host by default (override via WORKER_SOCKET_BIND_HOST for multi-host)
+  const bindHost = process.env.WORKER_SOCKET_BIND_HOST || env.WORKER_SOCKET_HOST || '127.0.0.1';
+  socketServer = new SocketServer({ host: bindHost, port: env.WORKER_SOCKET_PORT });
   await socketServer.start();
   setupSocketHandlers();
 
@@ -228,12 +258,12 @@ async function start() {
   health.on('change', async (snap) => {
     // Broadcast health to app
     socketServer?.broadcast(MESSAGE_TYPES.HEALTH_UPDATE, snap);
-    // If Redis just became CONNECTED and we have no workers, try to start
-    if (snap.redis.status === 'CONNECTED' && workerInstances.size === 0 && !shuttingDown) {
-      logger.info('[worker:manager] redis recovered, starting workers');
-      const conn = getRedisClient();
+    // If Redis is CONNECTED, reset restart counters & start any missing registered worker
+    if (snap.redis.status === 'CONNECTED' && !shuttingDown) {
       for (const def of registry.getAll()) {
-        if (!workerInstances.has(def.name)) {
+        if (!workerInstances.has(def.name) && !startingWorkers.has(def.name)) {
+          restartTrack.delete(def.name);
+          logger.info(`[worker:manager] redis available, starting worker ${def.name}`);
           await startWorker(def, getWorkerConnectionOptions(env));
         }
       }
@@ -271,6 +301,11 @@ async function shutdown(signal = 'SIGTERM') {
   shuttingDown = true;
   logger.info(`[worker:manager] shutting down (${signal})`);
 
+  for (const timer of restartTimers.values()) {
+    clearTimeout(timer);
+  }
+  restartTimers.clear();
+
   try {
     socketServer?.broadcast(MESSAGE_TYPES.WORKER_DOWN, { reason: signal, workers: health.getAllWorkers() });
   } catch {}
@@ -304,10 +339,11 @@ process.on('unhandledRejection', (reason) => {
   logger.error(`[worker:manager] unhandledRejection: ${reason}`);
 });
 
-// Only auto-start if run directly
-const isMain = process.argv[1] && import.meta.url.endsWith(process.argv[1].replace(/\\/g, '/')) ||
-  process.argv[1]?.includes('worker.js');
-if (isMain || process.argv[1]?.endsWith('worker.js')) {
+// Only auto-start when executed directly (`node src/worker/worker.js`)
+const isMain = Boolean(
+  process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url,
+);
+if (isMain) {
   start().catch((err) => {
     logger.error(`[worker:manager] startup failed: ${err.message}\n${err.stack}`);
     process.exit(1);

@@ -23,6 +23,7 @@ function getFallbackClient() {
         set: async () => {},
         del: async () => {},
         incr: async () => 1,
+        ttl: async () => -2,
         on: () => {},
       };
     }
@@ -47,6 +48,7 @@ function getFallbackClient() {
       set: async () => { throw new Error('Redis unavailable'); },
       del: async () => { throw new Error('Redis unavailable'); },
       incr: async () => { throw new Error('Redis unavailable'); },
+      ttl: async () => { throw new Error('Redis unavailable'); },
       quit: async () => {},
       disconnect: async () => {},
       on: () => {},

@@ -15,6 +15,17 @@ async function loadCreateClient() {
   return redisCreateClientPromise;
 }
 
+function withTimeout(promise, ms, label) {
+  let timer;
+  const timeoutPromise = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+    if (timer.unref) timer.unref();
+  });
+  return Promise.race([promise, timeoutPromise]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
 let client = null;
 let retryTimer = null;
 let connectPromise = null;
@@ -116,11 +127,11 @@ async function connectInternal() {
     }
 
     if (!client.isOpen) {
-      await client.connect();
+      await withTimeout(client.connect(), 6000, 'redis connect');
     }
 
-    // Verify with ping (with timeout)
-    await client.ping();
+    // Verify with bounded ping timeout so a half-open socket can never wedge CONNECTING state
+    await withTimeout(client.ping(), 5000, 'redis ping');
     retryCount = 0;
     setState(STATUS.CONNECTED, { lastError: null, nextRetryAt: null, retryCount: 0 });
     logger.info('[redis] connected and PING ok');
@@ -129,6 +140,12 @@ async function connectInternal() {
   } catch (err) {
     const msg = err?.message || String(err) || 'unknown';
     logger.error(`[redis] connect failed: ${msg}`);
+    // Tear down a potentially wedged client socket before retrying
+    if (client && /timed out/i.test(msg)) {
+      const staleClient = client;
+      client = null;
+      try { await staleClient.disconnect(); } catch {}
+    }
     if (currentState !== STATUS.RETRYING) {
       setState(STATUS.DISCONNECTED, { lastError: msg });
       scheduleRetry(msg);
